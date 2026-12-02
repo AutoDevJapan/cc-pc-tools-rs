@@ -30,10 +30,16 @@ func TestAgentResultCLIRecordsInitializationFailureWithoutChildOrCredentials(t *
 		t.Fatal("fixture")
 	}
 	var out bytes.Buffer
+	failFormat := func(context.Context, string) (string, error) { return "", errAgentResultFormat }
+	args := []string{"--config", config, "record", "--input", input}
+	if code := agentResultCLI(args, &out, failFormat); code != 75 || out.String() != "format_retry_same_input\n" {
+		t.Fatalf("formatter failure did not request the same input: %d %s", code, out.String())
+	}
+	out.Reset()
 	format := func(_ context.Context, text string) (string, error) {
 		return strings.Replace(text, "担当の結果を親へ返しました", "担当の結果を親へ報告しました", 1), nil
 	}
-	code := agentResultCLI([]string{"--config", config, "record", "--input", input}, &out, format)
+	code := agentResultCLI(args, &out, format)
 	var p map[string]any
 	if code != 0 || json.Unmarshal(out.Bytes(), &p) != nil || p["delivery"] != "pending" || p["work_completed"] != false || p["parent_received_at"] == "" {
 		t.Fatalf("CLI success was confused with work/delivery success: %d %s", code, out.String())

@@ -97,3 +97,23 @@ func TestAgentResultFormatterFailureLeavesNewReportUnreserved(t *testing.T) {
 		t.Fatalf("corrected retry could not save its first receipt: %v", err)
 	}
 }
+
+func TestAgentResultFormattingDoesNotHoldReceiptLock(t *testing.T) {
+	r, _ := fixture(t)
+	e := resultEvent()
+	var winner AgentResultRecord
+	r.formatAgentResult = func(ctx context.Context, _ string) (string, error) {
+		other := *r
+		other.formatAgentResult = nil
+		var err error
+		winner, err = other.recordAgentResultWithin(ctx, e)
+		if err != nil {
+			t.Fatalf("another recorder could not publish while formatting: %v", err)
+		}
+		return "", errAgentResultFormat
+	}
+	got, err := r.recordAgentResult(e)
+	if err != nil || winner.ID == "" || got != winner {
+		t.Fatalf("existing receipt did not win the concurrent formatting attempt: %v", err)
+	}
+}

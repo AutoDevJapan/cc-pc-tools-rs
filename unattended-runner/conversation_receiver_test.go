@@ -27,6 +27,17 @@ func TestConversationReceiverRejectsArgumentsBeforeLoading(t *testing.T) {
 	}
 }
 
+func TestConversationReceiverHelpDoesNotLoadState(t *testing.T) {
+	var out strings.Builder
+	code := conversationReceiverCLIWith([]string{"--help"}, &out, func() (*Runner, func(), error) {
+		t.Fatal("launcher compatibility check opened state")
+		return nil, nil, nil
+	})
+	if code != 0 || out.String() != "usage: unattended-runner conversation-receiver-tick [--drain-agent-results]\n" {
+		t.Fatalf("launcher compatibility check failed: %d %s", code, &out)
+	}
+}
+
 func TestConversationReceiverDeliveryFailurePinsIDsAndRedactsRawDiagnostic(t *testing.T) {
 	f := conversationTest(t, true)
 	q := f.ask(t)

@@ -15,7 +15,7 @@ import (
 func TestAgentResultDelayedResponseIsPendingAndBoundedByParentDeadline(t *testing.T) {
 	r, _ := fixture(t)
 	p, _ := r.recordAgentResult(resultEvent())
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	r.Run = func(child context.Context, _ string, _ ...string) (string, error) {
 		if _, ok := child.Deadline(); !ok {
@@ -65,11 +65,33 @@ func TestAgentResultDeliveryHasTimeAfterSlowWatches(t *testing.T) {
 		attempted = true
 		return "", errors.New("fixture sender deferred")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), agentResultMinimumSendBudget+1200*time.Millisecond)
 	defer cancel()
 	r.agentResultPhase(ctx, &Health{})
 	if !attempted || r.mustAgentResult(t, agentResultID(event)).Attempts != 1 {
 		t.Fatal("slow observations starved a received report")
+	}
+}
+
+func TestAgentResultShortDeadlineDoesNotConsumeRetry(t *testing.T) {
+	r, _ := fixture(t)
+	receipt, err := r.recordAgentResult(resultEvent())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Run = func(context.Context, string, ...string) (string, error) {
+		t.Fatal("short deadline spent a delivery attempt")
+		return "", nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), agentResultMinimumSendBudget-time.Second)
+	defer cancel()
+	h := Health{}
+	r.agentResultPhase(ctx, &h)
+	if got := r.mustAgentResult(t, receipt.ID); got != receipt {
+		t.Fatal("short deadline changed the saved receipt")
+	}
+	if len(h.Errors) != 1 || h.Errors[0] != "agent_result_delivery_budget_deferred" {
+		t.Fatalf("result budget exhaustion was not recorded: %v", h.Errors)
 	}
 }
 
@@ -295,19 +317,30 @@ func TestAgentResultDrainKeepsTerminalItemsWhenReceiptPublicationFails(t *testin
 	}
 	item := AgentDeferredItem{ID: "one-output", Kind: "build_output", Transition: "first-hold", Reason: "cleanup_busy", Scope: "unknown", Next: "owner_decision", OwnerRequired: true,
 		OwnerQuestion: AgentOwnerQuestion{Question: "保留しますか？", ChoiceA: "原文を維持", ChoiceB: "次の作業を確認", URL: "https://discord.com/channels/100/610/711"}}
-	if err := publish(jobPath, map[string]any{"id": e.Child, "status": "failed", "attempt": 1, "item_deferred": []AgentDeferredItem{item}}); err != nil {
+	if err := publish(jobPath, map[string]any{"id": e.Child, "status": "failed", "attempt": 1, "item_deferred": []AgentDeferredItem{item, {ID: "invalid"}}}); err != nil {
 		t.Fatal(err)
 	}
 	itemEvent := agentDeferredEvent(e, item)
 	itemID := agentResultID(itemEvent)
-	// Block only this receipt path. The watch can still persist independently.
+	notice := e
+	notice.Transition, notice.State, notice.Reason = "invalid-item-progress", "unverified", "item_progress_invalid"
+	notice.Remaining, notice.Next = "unverified", "review_result"
+	noticeID := agentResultID(notice)
+	// Block the two receipts. The watch can still persist independently.
 	blocked := r.agentResultPath(itemID)
+	blockedNotice := r.agentResultPath(noticeID)
 	if err := os.MkdirAll(blocked, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(blockedNotice, 0700); err != nil {
 		t.Fatal(err)
 	}
 	r.formatAgentResult = func(context.Context, string) (string, error) { return "", errAgentResultFormat }
 	r.observeAgentResults(context.Background(), &Health{})
 	if err := os.Remove(blocked); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(blockedNotice); err != nil {
 		t.Fatal(err)
 	}
 	if err := publish(jobPath, map[string]string{"id": e.Child, "status": "succeeded", "attempt": "2", "last_message": "状態: 完了"}); err != nil {
@@ -322,6 +355,9 @@ func TestAgentResultDrainKeepsTerminalItemsWhenReceiptPublicationFails(t *testin
 	itemReceipt := r.mustAgentResult(t, itemID)
 	if itemReceipt.Event != itemEvent || !strings.Contains(itemReceipt.Body, item.OwnerQuestion.URL) {
 		t.Fatal("recovered item changed the receipt or original question URL")
+	}
+	if diagnostic := r.mustAgentResult(t, noticeID); diagnostic.Event != notice {
+		t.Fatal("recovered diagnostic changed identity")
 	}
 	var archived agentResultWatch
 	path := filepath.Join(r.Config.Home, "agent-results", "closed-watches", agentWatchID(e)+".json")

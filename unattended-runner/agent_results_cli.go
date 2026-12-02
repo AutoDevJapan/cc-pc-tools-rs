@@ -113,8 +113,8 @@ func agentResultCLI(args []string, out io.Writer, format func(context.Context, s
 			return 75
 		}
 		if errors.Is(err, errAgentResultFormat) {
-			_, _ = io.WriteString(out, "agent result formatting deferred\n")
-			return 1
+			_, _ = io.WriteString(out, "format_retry_same_input\n")
+			return 75
 		}
 		_, _ = io.WriteString(out, "agent result operation deferred\n")
 		return 1

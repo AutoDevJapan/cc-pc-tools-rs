@@ -20,6 +20,8 @@ const agentResultAttempts = 4
 const agentResultBudget = 20 * time.Second
 const agentResultItemLimit = 32
 const agentWatchReadBudget = 2 * time.Second
+const agentResultMinimumSendBudget = 5 * time.Second
+const agentResultObservationSlack = 250 * time.Millisecond
 
 var errAgentOwnerQuestionScope = errors.New("owner_question_scope_invalid")
 var errAgentOwnerNotificationMissing = errors.New("owner_action_notification_missing")
@@ -92,6 +94,7 @@ type agentWatchTerminal struct {
 	Event        AgentResultEvent    `json:"event"`
 	Signature    string              `json:"signature"`
 	PendingItems []AgentDeferredItem `json:"pending_items,omitempty"`
+	InvalidItems bool                `json:"invalid_items,omitempty"`
 }
 
 var agentStateLabels = map[string]string{
@@ -234,39 +237,34 @@ func agentResultNotifies(e AgentResultEvent) bool {
 	// Every result is still returned and delivered, including silent holds.
 	return e.OwnerRequired
 }
+func (r *Runner) existingAgentResult(e AgentResultEvent, id string) (AgentResultRecord, error) {
+	var old AgentResultRecord
+	err := readJSON(r.agentResultPath(id), 1<<20, &old)
+	if os.IsNotExist(err) {
+		// A sender may have archived the receipt after the first lookup.
+		err = readJSON(filepath.Join(r.Config.Home, "agent-results", "verified", id+".json"), 1<<20, &old)
+	}
+	if os.IsNotExist(err) {
+		return AgentResultRecord{}, nil
+	}
+	if err != nil {
+		return AgentResultRecord{}, errors.New("agent result receipt unavailable")
+	}
+	if old.Domain != agentResultDomain || old.ID != id || old.Event != e || old.ParentReceived == "" {
+		return AgentResultRecord{}, errors.New("agent result retry differs")
+	}
+	return old, nil
+}
+
 func (r *Runner) recordAgentResultWithin(ctx context.Context, e AgentResultEvent) (AgentResultRecord, error) {
 	if err := validateAgentEvent(e); err != nil {
 		return AgentResultRecord{}, err
 	}
-	// All producers, including the periodic observer, share this short lock.
-	// The long-running runner lock is never needed for parent receipt ingestion.
-	unlock, err := r.agentReceiveLock(ctx)
-	if err != nil {
-		return AgentResultRecord{}, err
-	}
-	defer unlock()
 	id := agentResultID(e)
-	p := AgentResultRecord{Domain: agentResultDomain, ID: id, Event: e, ParentReceived: r.Now().UTC().Format(time.RFC3339Nano), NotifyOwner: agentResultNotifies(e)}
-	path := r.agentResultPath(id)
-	var old AgentResultRecord
-	if err := readJSON(path, 1<<20, &old); err == nil {
-		if old.Domain != agentResultDomain || old.ID != id || old.Event != e || old.ParentReceived == "" {
-			return p, errors.New("agent result retry differs")
-		}
-		return old, nil
-	} else if !os.IsNotExist(err) {
-		return p, errors.New("agent result receipt unavailable")
+	if old, err := r.existingAgentResult(e, id); err != nil || old.ID != "" {
+		return old, err
 	}
-	// The periodic sender may have atomically archived this very receipt after
-	// the first path lookup. A retry never replaces its verified result.
-	if err := readJSON(filepath.Join(r.Config.Home, "agent-results", "verified", id+".json"), 1<<20, &old); err == nil {
-		if old.Domain != agentResultDomain || old.ID != id || old.Event != e {
-			return p, errors.New("agent result retry differs")
-		}
-		return old, nil
-	} else if !os.IsNotExist(err) {
-		return p, errors.New("agent result receipt unavailable")
-	}
+	p := AgentResultRecord{Domain: agentResultDomain, ID: id, Event: e, NotifyOwner: agentResultNotifies(e)}
 	// This file is the parent's durable inbox and the supervisor's outbox.
 	// Old receipts can lack question details; never invalidate their history.
 	// New action-required input must supply the concrete, public question.
@@ -277,11 +275,23 @@ func (r *Runner) recordAgentResultWithin(ctx context.Context, e AgentResultEvent
 	if r.formatAgentResult != nil && finalAgentResult(e.State) {
 		format = func(text string) (string, error) { return r.formatAgentResult(ctx, text) }
 	}
-	p.Body, err = renderAgentResultBody(p, format)
+	body, formatErr := renderAgentResultBody(p, format)
+	// The formatter runs outside the inbox lock. Another producer can win
+	// while it runs; in that case the saved receipt and its body take precedence.
+	unlock, err := r.agentReceiveLock(ctx)
 	if err != nil {
 		return p, err
 	}
-	if err := publish(path, p); err != nil {
+	defer unlock()
+	if old, err := r.existingAgentResult(e, id); err != nil || old.ID != "" {
+		return old, err
+	}
+	if formatErr != nil {
+		return p, formatErr
+	}
+	p.Body = body
+	p.ParentReceived = r.Now().UTC().Format(time.RFC3339Nano)
+	if err := publish(filepath.Join(r.Config.Home, "agent-results", "records", id+".json"), p); err != nil {
 		return p, err
 	}
 	return p, nil
@@ -476,9 +486,9 @@ func (r *Runner) agentResultPhase(ctx context.Context, h *Health) {
 	defer cancel()
 	deadline, _ := work.Deadline()
 	// Source checks can consume the entire tick when several jobs respond
-	// slowly. Allow a full source check in the periodic tick and leave the
-	// remaining time for delivery of already received results.
-	observeBudget := min(time.Until(deadline)/2, agentWatchReadBudget+time.Second)
+	// slowly. Leave time for delivery of already received results and for
+	// releasing the inbox lock or persisting the observation after expiry.
+	observeBudget := min(time.Until(deadline)-agentResultMinimumSendBudget-agentResultObservationSlack, agentWatchReadBudget+time.Second)
 	observe, stopObserving := context.WithTimeout(work, observeBudget)
 	r.observeAgentResults(observe, h)
 	stopObserving()
@@ -515,7 +525,8 @@ func (r *Runner) agentResultPhase(ctx context.Context, h *Health) {
 				continue
 			}
 		}
-		if work.Err() != nil {
+		if work.Err() != nil || time.Until(deadline) < agentResultMinimumSendBudget {
+			h.Errors = append(h.Errors, "agent_result_delivery_budget_deferred")
 			return
 		}
 		p.Attempts++
@@ -743,16 +754,6 @@ func (r *Runner) observeAgentResults(ctx context.Context, h *Health) {
 			continue
 		}
 		sig, state, reason, items, badItems, err := r.agentWatchSnapshot(ctx, w.Event)
-		if badItems {
-			h.Errors = append(h.Errors, "agent_item_progress_invalid")
-			notice := w.Event
-			notice.Transition, notice.State, notice.Reason = "invalid-item-progress", "unverified", "item_progress_invalid"
-			notice.Remaining, notice.Next = "unverified", "review_result"
-			notice.OwnerRequired, notice.OwnerReply, notice.OwnerQuestion = false, false, AgentOwnerQuestion{}
-			if _, noticeErr := r.recordAgentResultWithin(ctx, notice); noticeErr != nil {
-				h.Errors = append(h.Errors, "agent_item_diagnostic_deferred")
-			}
-		}
 		unreadable := err != nil
 		if unreadable {
 			h.Errors = append(h.Errors, "agent_watch_source_deferred")
@@ -790,13 +791,16 @@ func (r *Runner) observeAgentResults(ctx context.Context, h *Health) {
 		// receipt lock or formatter can defer them to the next drain.
 		if finalAgentResult(state) && sig != w.Signature {
 			w.Generation++
-			w.PendingTerminal = &agentWatchTerminal{Event: w.observedResult(sig, state, reason), Signature: sig, PendingItems: items}
+			w.PendingTerminal = &agentWatchTerminal{Event: w.observedResult(sig, state, reason), Signature: sig, PendingItems: items, InvalidItems: badItems}
 			if publish(path, w) != nil {
 				h.Errors = append(h.Errors, "agent_watch_commit_deferred")
 				continue
 			}
 			r.completeAgentWatchTerminal(ctx, h, id, path, w)
 			continue
+		}
+		if badItems {
+			r.recordAgentItemDiagnostic(ctx, h, w.Event)
 		}
 		for _, item := range items {
 			if ctx.Err() != nil {
@@ -871,6 +875,18 @@ func (r *Runner) recordAgentWatchItem(ctx context.Context, w agentResultWatch, i
 	return err
 }
 
+func (r *Runner) recordAgentItemDiagnostic(ctx context.Context, h *Health, notice AgentResultEvent) bool {
+	h.Errors = append(h.Errors, "agent_item_progress_invalid")
+	notice.Transition, notice.State, notice.Reason = "invalid-item-progress", "unverified", "item_progress_invalid"
+	notice.Remaining, notice.Next = "unverified", "review_result"
+	notice.OwnerRequired, notice.OwnerReply, notice.OwnerQuestion = false, false, AgentOwnerQuestion{}
+	if _, err := r.recordAgentResultWithin(ctx, notice); err != nil {
+		h.Errors = append(h.Errors, "agent_item_diagnostic_deferred")
+		return false
+	}
+	return true
+}
+
 func (r *Runner) completeAgentWatchTerminal(ctx context.Context, h *Health, id, path string, w agentResultWatch) {
 	pending := w.PendingTerminal
 	if len(pending.PendingItems) > agentResultItemLimit || !shaPattern.MatchString(pending.Signature) || !finalAgentResult(pending.Event.State) ||
@@ -878,11 +894,12 @@ func (r *Runner) completeAgentWatchTerminal(ctx context.Context, h *Health, id, 
 		h.Errors = append(h.Errors, "agent_watch_receipt_deferred")
 		return
 	}
+	hadInvalid := pending.InvalidItems
 	remaining := pending.PendingItems[:0]
 	for _, item := range pending.PendingItems {
 		e := agentDeferredEvent(w.Event, item)
 		if !conversationID.MatchString(item.Transition) || validateAgentEvent(e) != nil || e.OwnerRequired && e.OwnerQuestion == (AgentOwnerQuestion{}) {
-			h.Errors = append(h.Errors, "agent_item_progress_invalid")
+			pending.InvalidItems = true
 			continue
 		}
 		if ctx.Err() != nil {
@@ -898,8 +915,11 @@ func (r *Runner) completeAgentWatchTerminal(ctx context.Context, h *Health, id, 
 	if terminalErr != nil {
 		h.Errors = append(h.Errors, "agent_watch_return_deferred")
 	}
-	if len(remaining) != 0 || terminalErr != nil {
-		if len(remaining) != len(pending.PendingItems) {
+	if pending.InvalidItems && r.recordAgentItemDiagnostic(ctx, h, w.Event) {
+		pending.InvalidItems = false
+	}
+	if len(remaining) != 0 || terminalErr != nil || pending.InvalidItems {
+		if len(remaining) != len(pending.PendingItems) || hadInvalid != pending.InvalidItems {
 			pending.PendingItems = remaining
 			if publish(path, w) != nil {
 				h.Errors = append(h.Errors, "agent_watch_commit_deferred")

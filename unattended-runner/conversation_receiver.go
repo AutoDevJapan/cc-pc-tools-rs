@@ -13,6 +13,7 @@ import (
 // One pass under the original runner lock. The existing Windows task supplies
 // the minute cadence; this command never runs the general periodic pipeline.
 const conversationReceiverBudget = 50 * time.Second
+const conversationReceiverResultTickBudget = 56 * time.Second
 
 // Each receiver guard command is bounded independently. Read-only scope checks
 // on held replies cannot consume the old twenty-second command allowance;
@@ -156,10 +157,21 @@ func conversationReceiverCLI(args []string, out io.Writer) int {
 }
 
 func conversationReceiverCLIWith(args []string, out io.Writer, load func() (*Runner, func(), error)) int {
+	const usage = "usage: unattended-runner conversation-receiver-tick [--drain-agent-results]"
+	if len(args) == 1 && args[0] == "--help" {
+		fmt.Fprintln(out, usage)
+		return 0
+	}
 	drainResults := len(args) == 1 && args[0] == "--drain-agent-results"
 	if len(args) != 0 && !drainResults {
-		fmt.Fprintln(out, "usage: unattended-runner conversation-receiver-tick [--drain-agent-results]")
+		fmt.Fprintln(out, usage)
 		return 2
+	}
+	overall := context.Background()
+	if drainResults {
+		deadline, cancel := context.WithTimeout(overall, conversationReceiverResultTickBudget)
+		defer cancel()
+		overall = deadline
 	}
 	r, unlock, err := load()
 	if errors.Is(err, errConversationBusy) {
@@ -171,16 +183,15 @@ func conversationReceiverCLIWith(args []string, out io.Writer, load func() (*Run
 		return 1
 	}
 	defer unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), conversationReceiverBudget)
+	ctx, cancel := context.WithTimeout(overall, conversationReceiverBudget)
 	h := r.conversationReceiverTick(ctx)
 	cancel()
 	report := receiverHealth(h)
 	receiverHealthErr := publish(filepath.Join(r.Config.Home, "conversation-receiver-health.json"), report)
 	resultFailed := false
 	if drainResults {
-		// Keep the receiver's full budget. Both phases use the same runner lock
-		// and together stay within the existing minute's processing budget.
-		resultCtx, stopResults := context.WithTimeout(context.Background(), periodicAgentResultBudget)
+		// Both phases use the same runner lock and share the recurring deadline.
+		resultCtx, stopResults := context.WithTimeout(overall, periodicAgentResultBudget)
 		started := r.Now().UTC().Format(time.RFC3339Nano)
 		result := Health{Errors: []string{}}
 		r.agentResultPhase(resultCtx, &result)

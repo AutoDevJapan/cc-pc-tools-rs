@@ -71,6 +71,8 @@ impl Fixture {
 struct Fake {
     calls: Vec<(Vec<String>, u64)>,
     bodies: Vec<Vec<u8>>,
+    format_inputs: Vec<String>,
+    format_result: Option<Result<String>>,
     attachments: Vec<Vec<u8>>,
     output: Option<Output>,
     error: bool,
@@ -283,6 +285,13 @@ fn normal_log_title_cannot_enable_check_mode() {
 }
 
 impl Effects for Fake {
+    fn format_outbound_body(&mut self, body: &str) -> Result<String> {
+        self.format_inputs.push(body.to_owned());
+        self.format_result
+            .clone()
+            .unwrap_or_else(|| Ok(body.to_owned()))
+    }
+
     fn http(&mut self, _: &str, _: &str, _: Option<&Value>, _: bool) -> Result<Value> {
         self.http_calls += 1;
         Err("bridge must not use HTTP".into())
@@ -373,8 +382,16 @@ impl Effects for Fake {
                 .trim_start_matches('\u{feff}')
                 .replace("\r\n", "\n")
                 .replace('\r', "\n");
+            let proof = fs::read(argument(args, "--clarification-file")).unwrap();
+            let body_hash = format!("{:x}", Sha256::digest(text.as_bytes()));
+            if let Some(expected) = serde_json::from_slice::<Value>(&proof)
+                .ok()
+                .and_then(|binding| binding["body_sha256"].as_str().map(str::to_owned))
+            {
+                assert_eq!(expected, body_hash);
+            }
             json!({"domain":"discord-conversation-v1","request_id":request,"check_only":true,"delivery":"not_sent","original_intent_retained":true,
-                "body_sha256":format!("{:x}",Sha256::digest(text.as_bytes())),"binding_sha256":format!("{:x}",Sha256::digest(fs::read(argument(args,"--clarification-file")).unwrap()))})
+                "body_sha256":body_hash,"binding_sha256":format!("{:x}",Sha256::digest(proof))})
         } else if args[4] == "ask" {
             json!({"request_id":request,"phase":"waiting","todo_id":2823,"thread_id":"600","progress_thread_id":"601","wait_requested":true})
         } else {
@@ -589,6 +606,204 @@ fn conversation_bridge_log_forwards_fixed_runner_arguments_and_immutable_body() 
     assert_eq!(fake.http_calls, 0);
     assert!(!result.to_string().contains("画面案を選んでください"));
     f.unchanged_legacy();
+}
+
+#[test]
+fn topic_log_formats_the_body_once_and_reuses_it_after_a_failed_send() {
+    let f = Fixture::new();
+    let source = "2.4.1版を確認しました。\n> 2.4.1版を確認して。\n`2.4.1版`";
+    let formatted = "バージョン2.4.1を確認しました。\n> 2.4.1版を確認して。\n`2.4.1版`";
+    fs::write(&f.body, source).unwrap();
+    let mut fake = Fake {
+        format_result: Some(Ok(formatted.into())),
+        error: true,
+        ..Fake::default()
+    };
+
+    assert!(bridge::try_log(
+        f.root.path(), &mut fake, "2.4.1版", "", Some(&f.body), false, &[]
+    ).is_err());
+    assert_eq!(fake.format_inputs, [source]);
+    assert_eq!(fake.bodies, [formatted.as_bytes()]);
+    assert_eq!(argument(&fake.calls[0].0, "--title"), "2.4.1版");
+    assert_eq!(fs::read_to_string(&f.body).unwrap(), source);
+
+    fake.error = false;
+    fake.format_result = Some(Err("updated formatter is unavailable".into()));
+    bridge::try_log(
+        f.root.path(), &mut fake, "2.4.1版", "", Some(&f.body), false, &[]
+    ).unwrap();
+    assert_eq!(fake.format_inputs, [source]);
+    assert_eq!(fake.bodies, [formatted.as_bytes(), formatted.as_bytes()]);
+    assert_eq!(fake.calls[0].0, fake.calls[1].0);
+    assert_eq!(fake.http_calls, 0);
+}
+
+#[test]
+fn topic_log_formatter_failure_prevents_sending() {
+    let f = Fixture::new();
+    let mut fake = Fake {
+        format_result: Some(Err("private formatter diagnostics".into())),
+        ..Fake::default()
+    };
+    let source = "2.4.1版を確認しました。";
+    let error = bridge::try_log(f.root.path(), &mut fake, "進捗", source, None, false, &[])
+        .unwrap_err();
+    assert!(!error.contains("private formatter diagnostics"));
+    assert_eq!(fake.format_inputs, [source]);
+    assert!(fake.calls.is_empty());
+    assert_eq!(fake.http_calls, 0);
+}
+
+#[test]
+fn topic_log_preserves_structured_and_purpose_bound_bodies() {
+    let samples = [
+        r#"{"message":"2.4.1版を確認してください。"}"#,
+        "受信した回答の全文です。\n<discord-owner-answer>\n2.4.1版を確認して。\n</discord-owner-answer>",
+        "説明です。\n<!-- cc-decision {\"version\":\"2.4.1版\"} -->",
+        "回答が必要：2.4.1版を選びますか？\na: 選ぶ\nb: 見送る",
+        "#!/bin/sh\nprintf '%s' '2.4.1版を確認してください。'",
+        "$ printf '%s' '2.4.1版'",
+        "受け取りました。",
+    ];
+    let f = Fixture::new();
+    let mut fake = Fake::default();
+    for source in samples {
+        bridge::try_log(f.root.path(), &mut fake, "進捗", source, None, false, &[]).unwrap();
+    }
+    assert!(fake.format_inputs.is_empty());
+    assert_eq!(fake.bodies, samples.map(str::as_bytes));
+}
+
+#[test]
+fn topic_log_rejects_a_formatter_that_changes_notification_authority() {
+    let f = Fixture::new();
+    let mut fake = Fake {
+        format_result: Some(Ok("回答が必要：選びますか？\na: 選ぶ\nb: 見送る".into())),
+        ..Fake::default()
+    };
+    assert!(bridge::try_log(
+        f.root.path(), &mut fake, "進捗", "対応不要です。\n報告です。", None, false, &[]
+    ).is_err());
+    assert!(fake.calls.is_empty());
+}
+
+#[test]
+fn topic_log_retries_a_preexisting_unformatted_body() {
+    let f = Fixture::new();
+    let mut fake = Fake::default();
+    let source = "2.4.1版を確認しました。";
+    bridge::try_log(f.root.path(), &mut fake, "進捗", source, None, false, &[]).unwrap();
+    let body = Path::new(argument(&fake.calls[0].0, "--body-file"));
+    let formatted = body.with_file_name("formatted");
+    fs::remove_file(formatted.join("body.txt")).unwrap();
+    fs::remove_file(formatted.join("body.sha256")).unwrap();
+    fs::remove_dir(formatted).unwrap();
+    fake.format_inputs.clear();
+    fake.format_result = Some(Err("formatter unavailable".into()));
+    bridge::try_log(f.root.path(), &mut fake, "進捗", source, None, false, &[]).unwrap();
+    assert!(fake.format_inputs.is_empty());
+    assert_eq!(fake.bodies, [source.as_bytes(), source.as_bytes()]);
+    assert_eq!(fake.calls[0].0, fake.calls[1].0);
+}
+
+#[test]
+fn post_and_ask_recover_the_first_formatted_body() {
+    use sha2::{Digest, Sha256};
+
+    let f = Fixture::new();
+    let original = "展開手順を補足します。\n2.4.1版の設定を確認しました。";
+    let formatted = "展開手順を補足します。\nバージョン2.4.1の設定を確認しました。";
+    fs::write(&f.body, original).unwrap();
+    let mut fake = Fake {
+        format_result: Some(Ok(formatted.into())),
+        error: true,
+        ..Fake::default()
+    };
+    assert!(bridge::try_post(f.root.path(), &mut fake, "600", &f.body, false, &[]).is_err());
+    let first = fake.calls[0].0.clone();
+    let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let identity = json!([
+        "normal-log-v1",
+        "既存の作業への報告",
+        digest(formatted.as_bytes()),
+        "600",
+        false,
+        []
+    ]);
+    let expected_id = format!("normal-log-{}", digest(identity.to_string().as_bytes()));
+    assert_eq!(argument(&first, "--request-id"), expected_id);
+
+    let manifest = f.root.path().join("clarification.json");
+    fs::write(
+        &manifest,
+        json!({"body_sha256":digest(formatted.as_bytes())}).to_string(),
+    )
+    .unwrap();
+    fake.error = false;
+    fake.format_result = Some(Err("updated formatter is unavailable".into()));
+    bridge::try_post_clarification(
+        f.root.path(), &mut fake, "600", &f.body, false, &[], &manifest,
+    )
+    .unwrap();
+    for (call, bytes) in fake.calls.iter().zip(&fake.bodies) {
+        assert_eq!(argument(&call.0, "--request-id"), expected_id);
+        assert_eq!(argument(&call.0, "--body-file"), argument(&first, "--body-file"));
+        assert_eq!(bytes, formatted.as_bytes());
+    }
+    assert_eq!(fake.calls.len(), 3);
+    assert_eq!(fake.format_inputs, [original]);
+    assert_eq!(fake.http_calls, 0);
+
+    let original = "2.4.1版の画面案を選んでください。";
+    let formatted = "バージョン2.4.1の画面案を選んでください。";
+    fs::write(&f.body, original).unwrap();
+    let mut fake = Fake {
+        format_result: Some(Ok(formatted.into())),
+        error: true,
+        ..Fake::default()
+    };
+    assert!(bridge::try_ask(f.root.path(), &mut fake, &f.ask()).is_err());
+    fake.error = false;
+    fake.format_result = Some(Err("updated formatter is unavailable".into()));
+    bridge::try_ask(f.root.path(), &mut fake, &f.ask()).unwrap();
+    assert_eq!(fake.calls[0].0, fake.calls[1].0);
+    assert_eq!(fake.format_inputs, [original]);
+    assert_eq!(fake.bodies, [formatted.as_bytes(), formatted.as_bytes()]);
+    let args = &fake.calls[0].0;
+    let decision: Value = serde_json::from_slice(&fs::read(&f.decision).unwrap()).unwrap();
+    let decision_hash = digest(&fs::read(argument(args, "--decision-file")).unwrap());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(argument(args, "--decision-file")).unwrap())
+            .unwrap(),
+        decision
+    );
+    let identity = json!([
+        "normal-ask-v1",
+        digest(formatted.as_bytes()),
+        decision_hash,
+        2823,
+        "画面案の選択",
+        "500"
+    ]);
+    assert_eq!(
+        argument(args, "--request-id"),
+        format!("normal-ask-{}", digest(identity.to_string().as_bytes()))
+    );
+    assert_eq!(fs::read_to_string(&f.body).unwrap(), original);
+
+    let mut ask = f.ask();
+    let image = f.root.path().join("attachment.png");
+    let image_bytes = b"\x89PNG\r\n\x1a\nfixture-original";
+    fs::write(&image, image_bytes).unwrap();
+    ask.attach = vec![image];
+    fake.format_inputs.clear();
+    fake.bodies.clear();
+    fake.attachments.clear();
+    bridge::try_ask(f.root.path(), &mut fake, &ask).unwrap();
+    assert!(fake.format_inputs.is_empty());
+    assert_eq!(fake.bodies, [original.as_bytes()]);
+    assert_eq!(fake.attachments, [image_bytes.to_vec()]);
 }
 
 #[test]

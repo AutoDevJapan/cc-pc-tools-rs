@@ -36,6 +36,7 @@ pub mod intake;
 pub mod ja_check;
 mod job_associations;
 pub mod job_titles;
+mod outbound_format;
 pub mod owner_wait;
 pub mod patrol;
 mod process_guard;

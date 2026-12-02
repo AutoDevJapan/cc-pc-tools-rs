@@ -30,6 +30,10 @@ fn real_go_state_bridge_fixture() {
     fs::write(&proof, r#"{"fixture":"cross-layer-proof"}"#).unwrap();
     struct GoState(std::ffi::OsString);
     impl Effects for GoState {
+        fn format_outbound_body(&mut self, body: &str) -> Result<String> {
+            Ok(body.to_owned())
+        }
+
         fn http(&mut self, _: &str, _: &str, _: Option<&Value>, _: bool) -> Result<Value> {
             Err("no HTTP in cross-layer fixture".into())
         }
@@ -187,6 +191,10 @@ struct Runner {
 }
 
 impl Effects for Runner {
+    fn format_outbound_body(&mut self, body: &str) -> Result<String> {
+        Ok(body.to_owned())
+    }
+
     fn http(&mut self, _: &str, _: &str, _: Option<&Value>, _: bool) -> Result<Value> {
         Err("the bridge must delegate authenticated inspection to its runner".into())
     }

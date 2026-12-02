@@ -145,6 +145,22 @@ Go側の失敗時は旧APIへ切り替えず、同じ入力での再試行を案
 標準出力にはGoが返した送信記録の確認結果だけを残し、本文と私的なファイルの場所は出さない。
 `replies/close/tick` など旧台帳を扱うコマンドは、この切り替えの対象に含めない。
 
+### Windowsで送信CLIを更新する
+
+更新中は、旧CLIでの `ask`・`log`・`post` の新規起動と再試行を止め、実行中の呼び出しが終了してから切り替える。
+同じ原稿でも、補正後の本文を使う新版では送信IDが変わる場合がある。
+旧版と新版を同じ保存先へ並行して起動すると、送信ごとのロックを順番に取れても、別IDの依頼として扱われる。
+
+既存の配備手順で `unattended/runner.lock` → `deployment.lock` → `recovery-messages.lock` の順に排他を取る。
+その間に現用exeのSHA-256とプロセス不在を確認し、同じボリュームにステージと旧版のバックアップを置いて
+`File.Replace` で `discord_ask.exe` を置き換える。`runner.lock` は既存Runnerの送受信を、
+`recovery-messages.lock` は送信側の台帳更新を止める。
+`deployment.lock` は配備担当同士の排他で、旧版CLIの本文準備や、異なる送信IDを照合する仕組みは持たない。
+
+切替後は配置したexeのSHA-256と所有者・ACLを照合し、呼び出しを新版だけに戻す。
+切替前の送信結果が不明なら、元の送信IDで記録を確認してから再試行する。
+切替後に作られた依頼を旧版へ戻して扱う場合にも、記録された送信IDと本文を使う。
+
 別担当の実反映と取消済み元作業を結ぶ場合は
 [実反映記録の仕様と利用順](delegated-implementation.md)の
 `source-verify`、必要時の`source-reacquire`、`implementation-record`、`close`を使う。

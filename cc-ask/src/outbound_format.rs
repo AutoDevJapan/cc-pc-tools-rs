@@ -6,13 +6,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) const BODY_LIMIT: u64 = 128 * 1024;
+pub(crate) const BODY_LIMIT: u64 = crate::recovery_messages::TEXT_BYTES as u64;
 pub(crate) const FAILED: &str = "GoDD Unslopで送信本文を補正できませんでした";
 
 pub(crate) fn is_prose(body: &str) -> bool {
     let text = body.trim_start_matches('\u{feff}').trim();
     // This general-purpose command also carries structured data and quotations.
-    // Bound decisions and standalone machine payloads keep their original bytes.
+    // Decision notices and standalone machine payloads keep their original bytes.
     !(text.is_empty()
         || text.starts_with(['{', '<'])
         || (text.starts_with('[') && serde_json::from_str::<serde_json::Value>(text).is_ok())
@@ -22,7 +22,8 @@ pub(crate) fn is_prose(body: &str) -> bool {
         || text.contains("<!-- cc-decision")
         || text.contains("<discord-owner-answer")
         || text.contains("<discord-original-question")
-        || text.starts_with("受け取りました。"))
+        || text.starts_with("受け取りました。")
+        || crate::recovery_messages::log_requires_owner_action(body) != Ok(false))
 }
 
 pub(crate) fn validate(source: &str, output: &str) -> Result<()> {
@@ -33,9 +34,8 @@ pub(crate) fn validate(source: &str, output: &str) -> Result<()> {
     if !is_prose(output)
         || crate::recovery_messages::report_declares_no_action(source)
             != crate::recovery_messages::report_declares_no_action(output)
-        || crate::recovery_messages::log_requires_owner_action(source)
-            != crate::recovery_messages::log_requires_owner_action(output)
-        || crate::questions::is_question(source) != crate::questions::is_question(output)
+        || crate::questions::is_question(source.trim_start_matches('\u{feff}'))
+            != crate::questions::is_question(output.trim_start_matches('\u{feff}'))
     {
         return Err(FAILED.into());
     }

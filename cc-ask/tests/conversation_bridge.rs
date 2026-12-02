@@ -807,6 +807,117 @@ fn post_and_ask_recover_the_first_formatted_body() {
 }
 
 #[test]
+fn rejected_asks_leave_the_first_valid_body_unreserved() {
+    let f = Fixture::new();
+    let valid = f.ask();
+    let decision = fs::read(&f.decision).unwrap();
+    let mut fake = Fake {
+        format_result: Some(Ok("先に保存してはいけない本文です。".into())),
+        ..Fake::default()
+    };
+
+    for (item, job) in [
+        (Some(3277), None),
+        (None, Some("job-3277")),
+        (Some(0), Some("job-3277")),
+        (Some(3277), Some("invalid job")),
+    ] {
+        let mut args = valid.clone();
+        args.scheduler_item = item;
+        args.scheduler_job = job.map(str::to_owned);
+        assert!(bridge::try_ask(f.root.path(), &mut fake, &args).is_err());
+        assert!(!f.root.path().join("conversation-bridge").exists());
+    }
+
+    let mut args = valid.clone();
+    args.title = "行をまたぐ\nタイトル".into();
+    assert!(bridge::try_ask(f.root.path(), &mut fake, &args).is_err());
+    let original = fs::read(&f.body).unwrap();
+    fs::write(&f.body, "展開先を選んでください。<@123>").unwrap();
+    assert!(bridge::try_ask(f.root.path(), &mut fake, &valid).is_err());
+    fs::write(&f.body, original).unwrap();
+    let mut args = valid.clone();
+    args.thread = Some("000000000000000000500".into());
+    let mut long_origin: Value = serde_json::from_slice(&decision).unwrap();
+    long_origin["scope"]["origin_thread_id"] = json!(args.thread);
+    fs::write(&f.decision, long_origin.to_string()).unwrap();
+    assert!(bridge::try_ask(f.root.path(), &mut fake, &args).is_err());
+    fs::write(&f.decision, r#"{"todo_id":2823,"scope":{"origin_thread_id":"500"}}"#).unwrap();
+    assert!(bridge::try_ask(f.root.path(), &mut fake, &valid).is_err());
+    fs::write(&f.decision, &decision).unwrap();
+    assert!(fake.format_inputs.is_empty());
+    assert!(fake.calls.is_empty());
+    assert!(!f.root.path().join("conversation-bridge").exists());
+
+    let mut actor = valid.clone();
+    actor.scheduler_item = Some(3277);
+    actor.scheduler_job = Some("unverified-job".into());
+    fake.error = true;
+    assert!(bridge::try_ask(f.root.path(), &mut fake, &actor).is_err());
+    assert!(fake.format_inputs.is_empty());
+    assert_eq!(
+        fs::read_dir(f.root.path().join("conversation-bridge"))
+            .unwrap()
+            .count(),
+        0,
+    );
+    fake.calls.clear();
+    fake.bodies.clear();
+    fake.error = false;
+
+    let mut args = valid;
+    args.owner_only = None;
+    fake.format_result = Some(Ok("Chromeで検査してもよろしいですか？".into()));
+    assert_eq!(
+        bridge::try_ask(f.root.path(), &mut fake, &args).unwrap_err(),
+        BLOCKED_MESSAGE,
+    );
+    assert!(fake.calls.is_empty());
+    assert_eq!(
+        fs::read_dir(f.root.path().join("conversation-bridge"))
+            .unwrap()
+            .count(),
+        0,
+    );
+
+    fake.format_result = Some(Ok("画面案を選んでください。<@123>".into()));
+    assert!(bridge::try_ask(f.root.path(), &mut fake, &args).is_err());
+    assert!(fake.calls.is_empty());
+    assert_eq!(
+        fs::read_dir(f.root.path().join("conversation-bridge"))
+            .unwrap()
+            .count(),
+        0,
+    );
+
+    let accepted = "画面案を選んでください。";
+    fake.format_result = Some(Ok(accepted.into()));
+    bridge::try_ask(f.root.path(), &mut fake, &args).unwrap();
+    assert_eq!(fake.bodies, [accepted.as_bytes()]);
+    assert_eq!(fake.calls.len(), 1);
+    assert_eq!(fake.http_calls, 0);
+}
+
+#[test]
+fn bom_owner_action_reports_keep_the_original_body() {
+    let f = Fixture::new();
+    let body = "\u{feff}回答が必要：展開先を選びますか？\na: 既存のフォルダー\nb: 新しいフォルダー";
+    fs::write(&f.body, body).unwrap();
+    let mut fake = Fake {
+        format_result: Some(Err("must not run for an owner action".into())),
+        ..Fake::default()
+    };
+    bridge::try_log(f.root.path(), &mut fake, "展開先", "", Some(&f.body), true, &[]).unwrap();
+    bridge::try_post(f.root.path(), &mut fake, "600", &f.body, true, &[]).unwrap();
+    assert!(fake.format_inputs.is_empty());
+    assert_eq!(fake.bodies, [body.as_bytes(), body.as_bytes()]);
+    assert!(fake.calls.iter().all(|(args, _)| args.iter().any(|arg| arg == "--notify")));
+    bridge::try_ask(f.root.path(), &mut fake, &f.ask()).unwrap();
+    assert_eq!(fake.bodies.last().unwrap(), body.as_bytes());
+    assert!(fake.format_inputs.is_empty());
+}
+
+#[test]
 fn conversation_bridge_log_identity_uses_content_title_notify_and_image_bytes() {
     let f = Fixture::new();
     let other_body = f.root.path().join("other-body.txt");

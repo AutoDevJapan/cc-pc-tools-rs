@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -17,6 +18,8 @@ import (
 const agentResultDomain = "parent-agent-result-v1"
 const agentResultAttempts = 4
 const agentResultBudget = 20 * time.Second
+const agentResultItemLimit = 32
+const agentWatchReadBudget = 2 * time.Second
 
 var errAgentOwnerQuestionScope = errors.New("owner_question_scope_invalid")
 var errAgentOwnerNotificationMissing = errors.New("owner_action_notification_missing")
@@ -86,8 +89,9 @@ type agentResultWatch struct {
 }
 
 type agentWatchTerminal struct {
-	Event     AgentResultEvent `json:"event"`
-	Signature string           `json:"signature"`
+	Event        AgentResultEvent    `json:"event"`
+	Signature    string              `json:"signature"`
+	PendingItems []AgentDeferredItem `json:"pending_items,omitempty"`
 }
 
 var agentStateLabels = map[string]string{
@@ -470,7 +474,14 @@ func agentDeliveredBody(content, body string) bool {
 func (r *Runner) agentResultPhase(ctx context.Context, h *Health) {
 	work, cancel := context.WithTimeout(ctx, agentResultBudget)
 	defer cancel()
-	r.observeAgentResults(work, h)
+	deadline, _ := work.Deadline()
+	// Source checks can consume the entire tick when several jobs respond
+	// slowly. Allow a full source check in the periodic tick and leave the
+	// remaining time for delivery of already received results.
+	observeBudget := min(time.Until(deadline)/2, agentWatchReadBudget+time.Second)
+	observe, stopObserving := context.WithTimeout(work, observeBudget)
+	r.observeAgentResults(observe, h)
+	stopObserving()
 	ids, err := r.agentResultSlice("records", 16)
 	if err != nil {
 		h.Errors = append(h.Errors, "agent_result_queue_deferred")
@@ -503,6 +514,9 @@ func (r *Runner) agentResultPhase(ctx context.Context, h *Health) {
 			if err != nil || r.Now().Before(at) {
 				continue
 			}
+		}
+		if work.Err() != nil {
+			return
 		}
 		p.Attempts++
 		p.LastError = "delivery_unverified"
@@ -598,7 +612,7 @@ func (r *Runner) agentWatchSnapshot(parent context.Context, e AgentResultEvent) 
 	if guard == nil {
 		guard = historyReadGuard
 	}
-	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
+	ctx, cancel := context.WithTimeout(parent, agentWatchReadBudget)
 	defer cancel()
 	if !guard(ctx, path) {
 		return "", "", "", nil, false, errors.New("agent result source protected")
@@ -619,9 +633,9 @@ func (r *Runner) agentWatchSnapshot(parent context.Context, e AgentResultEvent) 
 		if json.Unmarshal(raw, &rows) != nil {
 			badItems = true
 		} else {
-			if len(rows) > 32 {
+			if len(rows) > agentResultItemLimit {
 				badItems = true
-				rows = rows[:32]
+				rows = rows[:agentResultItemLimit]
 			}
 			for _, row := range rows {
 				var item AgentDeferredItem
@@ -772,22 +786,23 @@ func (r *Runner) observeAgentResults(ctx context.Context, h *Health) {
 				continue
 			}
 		}
+		// Persist terminal observations and their item reports before any
+		// receipt lock or formatter can defer them to the next drain.
+		if finalAgentResult(state) && sig != w.Signature {
+			w.Generation++
+			w.PendingTerminal = &agentWatchTerminal{Event: w.observedResult(sig, state, reason), Signature: sig, PendingItems: items}
+			if publish(path, w) != nil {
+				h.Errors = append(h.Errors, "agent_watch_commit_deferred")
+				continue
+			}
+			r.completeAgentWatchTerminal(ctx, h, id, path, w)
+			continue
+		}
 		for _, item := range items {
 			if ctx.Err() != nil {
 				return
 			}
-			e := agentDeferredEvent(w.Event, item)
-			baseline := false
-			for _, prior := range w.BaselineItems {
-				if e.Transition == prior {
-					baseline = true
-					break
-				}
-			}
-			if baseline {
-				continue
-			}
-			if _, itemErr := r.recordAgentResultWithin(ctx, e); itemErr != nil {
+			if itemErr := r.recordAgentWatchItem(ctx, w, item); itemErr != nil {
 				h.Errors = append(h.Errors, "agent_item_return_deferred")
 			}
 		}
@@ -809,17 +824,6 @@ func (r *Runner) observeAgentResults(ctx context.Context, h *Health) {
 				e.Transition = "result-wait-limit"
 			} else if unreadable {
 				e.Transition = fmt.Sprintf("observation-%d-%s", w.Generation, canonicalHash(w.Signature)[:24])
-			}
-			if finalAgentResult(state) {
-				// Keep the exact transition before formatting can fail. The job
-				// may already be on another attempt by the next observation.
-				w.PendingTerminal = &agentWatchTerminal{Event: e, Signature: sig}
-				if publish(path, w) != nil {
-					h.Errors = append(h.Errors, "agent_watch_commit_deferred")
-					continue
-				}
-				r.completeAgentWatchTerminal(ctx, h, id, path, w)
-				continue
 			}
 			if _, err := r.recordAgentResultWithin(ctx, e); err != nil {
 				h.Errors = append(h.Errors, "agent_watch_return_deferred")
@@ -858,15 +862,49 @@ func (w agentResultWatch) observedResult(signature, state, reason string) AgentR
 	return e
 }
 
+func (r *Runner) recordAgentWatchItem(ctx context.Context, w agentResultWatch, item AgentDeferredItem) error {
+	e := agentDeferredEvent(w.Event, item)
+	if slices.Contains(w.BaselineItems, e.Transition) {
+		return nil
+	}
+	_, err := r.recordAgentResultWithin(ctx, e)
+	return err
+}
+
 func (r *Runner) completeAgentWatchTerminal(ctx context.Context, h *Health, id, path string, w agentResultWatch) {
 	pending := w.PendingTerminal
-	if !shaPattern.MatchString(pending.Signature) || !finalAgentResult(pending.Event.State) ||
+	if len(pending.PendingItems) > agentResultItemLimit || !shaPattern.MatchString(pending.Signature) || !finalAgentResult(pending.Event.State) ||
 		pending.Event != w.observedResult(pending.Signature, pending.Event.State, pending.Event.Reason) {
 		h.Errors = append(h.Errors, "agent_watch_receipt_deferred")
 		return
 	}
-	if _, err := r.recordAgentResultWithin(ctx, pending.Event); err != nil {
+	remaining := pending.PendingItems[:0]
+	for _, item := range pending.PendingItems {
+		e := agentDeferredEvent(w.Event, item)
+		if !conversationID.MatchString(item.Transition) || validateAgentEvent(e) != nil || e.OwnerRequired && e.OwnerQuestion == (AgentOwnerQuestion{}) {
+			h.Errors = append(h.Errors, "agent_item_progress_invalid")
+			continue
+		}
+		if ctx.Err() != nil {
+			remaining = append(remaining, item)
+			continue
+		}
+		if err := r.recordAgentWatchItem(ctx, w, item); err != nil {
+			remaining = append(remaining, item)
+			h.Errors = append(h.Errors, "agent_item_return_deferred")
+		}
+	}
+	_, terminalErr := r.recordAgentResultWithin(ctx, pending.Event)
+	if terminalErr != nil {
 		h.Errors = append(h.Errors, "agent_watch_return_deferred")
+	}
+	if len(remaining) != 0 || terminalErr != nil {
+		if len(remaining) != len(pending.PendingItems) {
+			pending.PendingItems = remaining
+			if publish(path, w) != nil {
+				h.Errors = append(h.Errors, "agent_watch_commit_deferred")
+			}
+		}
 		return
 	}
 	w.Signature, w.ObservationReported = pending.Signature, false

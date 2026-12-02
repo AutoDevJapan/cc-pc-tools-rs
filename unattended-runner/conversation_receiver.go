@@ -183,7 +183,11 @@ func conversationReceiverCLIWith(args []string, out io.Writer, load func() (*Run
 		return 1
 	}
 	defer unlock()
-	ctx, cancel := context.WithTimeout(overall, conversationReceiverBudget)
+	receiveBudget := conversationReceiverBudget
+	if deadline, hasDeadline := overall.Deadline(); hasDeadline {
+		receiveBudget = min(receiveBudget, time.Until(deadline)-periodicAgentResultBudget)
+	}
+	ctx, cancel := context.WithTimeout(overall, receiveBudget)
 	h := r.conversationReceiverTick(ctx)
 	cancel()
 	report := receiverHealth(h)

@@ -95,6 +95,59 @@ func TestAgentResultShortDeadlineDoesNotConsumeRetry(t *testing.T) {
 	}
 }
 
+func TestAgentResultPhaseRetriesWatchDeferredByObservationDeadline(t *testing.T) {
+	r, _ := fixture(t)
+	r.JobsPath = t.TempDir()
+	r.AgentResultGuard = func(context.Context, string) bool { return true }
+	children := make(map[string]string)
+	for _, child := range []string{"worker-one", "worker-two"} {
+		e := resultEvent()
+		e.Source, e.Child = "codex_jobs", child
+		if err := publish(filepath.Join(r.JobsPath, child, "job.json"), map[string]string{"id": child, "status": "running"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.watchAgentResult(e); err != nil {
+			t.Fatal(err)
+		}
+		children[agentWatchID(e)] = child
+	}
+	ordered, err := r.agentResultSlice("watches", 2)
+	if err != nil || len(ordered) != 2 {
+		t.Fatalf("watch setup failed: %v", err)
+	}
+	first, second := children[ordered[0]], children[ordered[1]]
+	var observed []string
+	r.AgentResultGuard = func(ctx context.Context, path string) bool {
+		child := filepath.Base(filepath.Dir(path))
+		observed = append(observed, child)
+		if child == first || len(observed) == 2 {
+			timer := time.NewTimer(600 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				return false
+			}
+		}
+		return ctx.Err() == nil
+	}
+	path := filepath.Join(r.Config.Home, "agent-results", "watches-cursor.json")
+	for i, want := range ordered {
+		ctx, cancel := context.WithTimeout(context.Background(), agentResultMinimumSendBudget+agentResultObservationSlack+time.Second)
+		r.agentResultPhase(ctx, &Health{})
+		cancel()
+		if i == 0 {
+			var cursor string
+			if err := readJSON(path, 1024, &cursor); err != nil || cursor != want {
+				t.Fatalf("watch skipped when the first tick ran out of time: %v", err)
+			}
+		}
+	}
+	if len(observed) != 4 || observed[0] != first || observed[1] != second || observed[2] != second || observed[3] != first {
+		t.Fatalf("next tick did not start with the deferred watch: %v", observed)
+	}
+}
+
 func TestAgentResultRepeatedWaitsAreDistinctNewTransitions(t *testing.T) {
 	r, _ := fixture(t)
 	r.JobsPath = filepath.Join(t.TempDir(), "jobs")

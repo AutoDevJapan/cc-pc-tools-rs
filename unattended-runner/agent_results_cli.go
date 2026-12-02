@@ -17,7 +17,7 @@ import (
 
 // record never needs Discord credentials or a running parent process. The
 // existing periodic task consumes the parent's saved receipt afterwards.
-func agentResultCLI(args []string, out io.Writer) int {
+func agentResultCLI(args []string, out io.Writer, format func(context.Context, string) (string, error)) int {
 	fs := flag.NewFlagSet("agent-result", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	config := fs.String("config", conversationDefaultConfig, "")
@@ -59,6 +59,7 @@ func agentResultCLI(args []string, out io.Writer) int {
 	if !ok {
 		return 1
 	}
+	r.formatAgentResult = format
 	var result any
 	switch command {
 	case "record", "watch":
@@ -110,6 +111,10 @@ func agentResultCLI(args []string, out io.Writer) int {
 		if errors.Is(err, errAgentReceiverBusy) {
 			_, _ = io.WriteString(out, "busy_retry_same_input\n")
 			return 75
+		}
+		if errors.Is(err, errAgentResultFormat) {
+			_, _ = io.WriteString(out, "agent result formatting deferred\n")
+			return 1
 		}
 		_, _ = io.WriteString(out, "agent result operation deferred\n")
 		return 1

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf16"
 )
 
 const agentResultDomain = "parent-agent-result-v1"
@@ -236,7 +237,6 @@ func (r *Runner) recordAgentResultWithin(ctx context.Context, e AgentResultEvent
 	defer unlock()
 	id := agentResultID(e)
 	p := AgentResultRecord{Domain: agentResultDomain, ID: id, Event: e, ParentReceived: r.Now().UTC().Format(time.RFC3339Nano), NotifyOwner: agentResultNotifies(e)}
-	p.Body = agentResultBody(p)
 	path := r.agentResultPath(id)
 	var old AgentResultRecord
 	if err := readJSON(path, 1<<20, &old); err == nil {
@@ -263,6 +263,14 @@ func (r *Runner) recordAgentResultWithin(ctx context.Context, e AgentResultEvent
 	if e.OwnerRequired && e.OwnerQuestion == (AgentOwnerQuestion{}) {
 		return p, errors.New("concrete owner question and choices required")
 	}
+	var format func(string) (string, error)
+	if r.formatAgentResult != nil && finalAgentResult(e.State) {
+		format = func(text string) (string, error) { return r.formatAgentResult(ctx, text) }
+	}
+	p.Body, err = renderAgentResultBody(p, format)
+	if err != nil {
+		return p, err
+	}
 	if err := publish(path, p); err != nil {
 		return p, err
 	}
@@ -272,6 +280,21 @@ func agentResultBody(p AgentResultRecord) string {
 	if p.Body != "" {
 		return p.Body
 	}
+	// Legacy receipts with no stored presentation still use the original render.
+	body, _ := renderAgentResultBody(p, nil)
+	return body
+}
+
+func finalAgentResult(state string) bool {
+	switch state {
+	case "completed", "stopped", "rejected", "start_failed", "failed", "timeout", "cancelled", "lost", "parent_stopped":
+		return true
+	default:
+		return false
+	}
+}
+
+func renderAgentResultBody(p AgentResultRecord, format func(string) (string, error)) (string, error) {
 	state := "継続中"
 	if p.Event.State == "completed" {
 		state = "完了"
@@ -280,13 +303,25 @@ func agentResultBody(p AgentResultRecord) string {
 	if p.Event.OwnerRequired {
 		decision = "必要（元の質問で扱います）"
 	}
-	body := fmt.Sprintf("状態: %s\n【PCの道具】担当の結果を親へ返しました（元ToDo %d）。\n結果: %s\n理由: %s\n残作業: %s\n次の処置: %s\n本人の判断: %s", state, p.Event.Todo, agentStateLabels[p.Event.State], agentReasonLabels[p.Event.Reason], agentRemainingLabels[p.Event.Remaining], agentNextLabels[p.Event.Next], decision)
+	preface := "この対象だけ回答を待ち、AI側はほかの作業を続けます。"
+	if !p.Event.OwnerRequired {
+		next := map[string]string{"none": "結果の記録を終えました。", "review_result": "保存した結果を確認して作業を続けます。", "retry": "同じ依頼の再開を進めます。", "wait_dependency": "先行作業が終わり次第、作業を再開します。"}[p.Event.Next]
+		preface = "AI側で" + next + "返信やPC操作は要りません。"
+	}
+	prose := []string{preface, "担当の結果を親へ返しました", agentReasonLabels[p.Event.Reason], agentRemainingLabels[p.Event.Remaining], agentNextLabels[p.Event.Next]}
+	if format != nil {
+		var err error
+		prose, err = formatAgentResultProse(prose, format)
+		if err != nil {
+			return "", err
+		}
+	}
+	body := fmt.Sprintf("状態: %s\n【PCの道具】%s（元ToDo %d）。\n結果: %s\n理由: %s\n残作業: %s\n次の処置: %s\n本人の判断: %s", state, prose[1], p.Event.Todo, agentStateLabels[p.Event.State], prose[2], prose[3], prose[4], decision)
 	if p.Event.OwnerRequired {
 		q := p.Event.OwnerQuestion
-		body = fmt.Sprintf("回答が必要：%s\n a: %s\n b: %s\n回答先: <%s>\nこの対象だけ回答を待ち、AI側はほかの作業を続けます。\n\n%s", q.Question, q.ChoiceA, q.ChoiceB, q.URL, body)
+		body = fmt.Sprintf("回答が必要：%s\n a: %s\n b: %s\n回答先: <%s>\n%s\n\n%s", q.Question, q.ChoiceA, q.ChoiceB, q.URL, prose[0], body)
 	} else {
-		next := map[string]string{"none": "結果の記録を終えました。", "review_result": "保存した結果を確認して作業を続けます。", "retry": "同じ依頼の再開を進めます。", "wait_dependency": "先行作業が終わり次第、作業を再開します。"}[p.Event.Next]
-		body = "対応不要です。AI側で" + next + "返信やPC操作は要りません。\n\n" + body
+		body = "対応不要です。" + prose[0] + "\n\n" + body
 	}
 	if p.Event.State == "item_deferred" {
 		capacity := "未計測"
@@ -303,7 +338,11 @@ func agentResultBody(p AgentResultRecord) string {
 		// parent receipt distinguishes separate events with the same prose.
 		body += "\n\n-# 結果記録: " + p.ID[:40]
 	}
-	return body
+	// The ordinary sender reserves 350 of Discord's 2000 UTF-16 units.
+	if format != nil && len(utf16.Encode([]rune(body))) > 1650 {
+		return "", errAgentResultFormat
+	}
+	return body, nil
 }
 func agentResultFiles(home, kind string) ([]string, error) {
 	entries, err := os.ReadDir(filepath.Join(home, "agent-results", kind))

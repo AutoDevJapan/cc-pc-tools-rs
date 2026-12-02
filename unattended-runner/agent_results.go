@@ -7,18 +7,26 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf16"
 )
 
 const agentResultDomain = "parent-agent-result-v1"
 const agentResultAttempts = 4
 const agentResultBudget = 20 * time.Second
+const agentResultItemLimit = 32
+const agentWatchReadBudget = 2 * time.Second
+const agentResultMinimumSendBudget = 5 * time.Second
+const agentResultObservationSlack = 250 * time.Millisecond
+const agentResultFormatBudget = 5 * time.Second
 
 var errAgentOwnerQuestionScope = errors.New("owner_question_scope_invalid")
 var errAgentOwnerNotificationMissing = errors.New("owner_action_notification_missing")
+var errAgentResultConflict = errors.New("agent result retry differs")
 
 // Public, non-secret text from the parent's existing owner question.
 // This result post points back to that question; it does not create another ask.
@@ -70,17 +78,25 @@ type AgentResultRecord struct {
 	EffectiveNotify *bool            `json:"effective_notify,omitempty"`
 }
 type agentResultWatch struct {
-	Domain                  string           `json:"domain"`
-	Event                   AgentResultEvent `json:"event"`
-	Signature               string           `json:"signature"`
-	Closed                  bool             `json:"closed"`
-	Generation              uint64           `json:"generation"`
-	Deadline                string           `json:"result_deadline"`
-	BaselineItems           []string         `json:"baseline_item_transitions,omitempty"`
-	WaitReported            bool             `json:"wait_limit_reported,omitempty"`
-	ObservationReported     bool             `json:"observation_reported,omitempty"`
-	StableWaitSignature     bool             `json:"stable_wait_signature,omitempty"`
-	DependencyWaitSignature bool             `json:"dependency_wait_signature,omitempty"`
+	Domain                  string              `json:"domain"`
+	Event                   AgentResultEvent    `json:"event"`
+	Signature               string              `json:"signature"`
+	Closed                  bool                `json:"closed"`
+	Generation              uint64              `json:"generation"`
+	Deadline                string              `json:"result_deadline"`
+	BaselineItems           []string            `json:"baseline_item_transitions,omitempty"`
+	WaitReported            bool                `json:"wait_limit_reported,omitempty"`
+	ObservationReported     bool                `json:"observation_reported,omitempty"`
+	StableWaitSignature     bool                `json:"stable_wait_signature,omitempty"`
+	DependencyWaitSignature bool                `json:"dependency_wait_signature,omitempty"`
+	PendingTerminal         *agentWatchTerminal `json:"pending_terminal,omitempty"`
+}
+
+type agentWatchTerminal struct {
+	Event        AgentResultEvent    `json:"event"`
+	Signature    string              `json:"signature"`
+	PendingItems []AgentDeferredItem `json:"pending_items,omitempty"`
+	InvalidItems bool                `json:"invalid_items,omitempty"`
 }
 
 var agentStateLabels = map[string]string{
@@ -223,47 +239,64 @@ func agentResultNotifies(e AgentResultEvent) bool {
 	// Every result is still returned and delivered, including silent holds.
 	return e.OwnerRequired
 }
+func (r *Runner) existingAgentResult(e AgentResultEvent, id string) (AgentResultRecord, error) {
+	var old AgentResultRecord
+	err := readJSON(r.agentResultPath(id), 1<<20, &old)
+	if os.IsNotExist(err) {
+		// A sender may have archived the receipt after the first lookup.
+		err = readJSON(filepath.Join(r.Config.Home, "agent-results", "verified", id+".json"), 1<<20, &old)
+	}
+	if os.IsNotExist(err) {
+		return AgentResultRecord{}, nil
+	}
+	if err != nil {
+		return AgentResultRecord{}, errors.New("agent result receipt unavailable")
+	}
+	if old.Domain != agentResultDomain || old.ID != id || old.ParentReceived == "" {
+		return AgentResultRecord{}, errors.New("agent result receipt unavailable")
+	}
+	if old.Event != e {
+		return AgentResultRecord{}, errAgentResultConflict
+	}
+	return old, nil
+}
+
 func (r *Runner) recordAgentResultWithin(ctx context.Context, e AgentResultEvent) (AgentResultRecord, error) {
 	if err := validateAgentEvent(e); err != nil {
 		return AgentResultRecord{}, err
 	}
-	// All producers, including the periodic observer, share this short lock.
-	// The long-running runner lock is never needed for parent receipt ingestion.
-	unlock, err := r.agentReceiveLock(ctx)
-	if err != nil {
-		return AgentResultRecord{}, err
-	}
-	defer unlock()
 	id := agentResultID(e)
-	p := AgentResultRecord{Domain: agentResultDomain, ID: id, Event: e, ParentReceived: r.Now().UTC().Format(time.RFC3339Nano), NotifyOwner: agentResultNotifies(e)}
-	p.Body = agentResultBody(p)
-	path := r.agentResultPath(id)
-	var old AgentResultRecord
-	if err := readJSON(path, 1<<20, &old); err == nil {
-		if old.Domain != agentResultDomain || old.ID != id || old.Event != e || old.ParentReceived == "" {
-			return p, errors.New("agent result retry differs")
-		}
-		return old, nil
-	} else if !os.IsNotExist(err) {
-		return p, errors.New("agent result receipt unavailable")
+	if old, err := r.existingAgentResult(e, id); err != nil || old.ID != "" {
+		return old, err
 	}
-	// The periodic sender may have atomically archived this very receipt after
-	// the first path lookup. A retry never replaces its verified result.
-	if err := readJSON(filepath.Join(r.Config.Home, "agent-results", "verified", id+".json"), 1<<20, &old); err == nil {
-		if old.Domain != agentResultDomain || old.ID != id || old.Event != e {
-			return p, errors.New("agent result retry differs")
-		}
-		return old, nil
-	} else if !os.IsNotExist(err) {
-		return p, errors.New("agent result receipt unavailable")
-	}
+	p := AgentResultRecord{Domain: agentResultDomain, ID: id, Event: e, NotifyOwner: agentResultNotifies(e)}
 	// This file is the parent's durable inbox and the supervisor's outbox.
 	// Old receipts can lack question details; never invalidate their history.
 	// New action-required input must supply the concrete, public question.
 	if e.OwnerRequired && e.OwnerQuestion == (AgentOwnerQuestion{}) {
 		return p, errors.New("concrete owner question and choices required")
 	}
-	if err := publish(path, p); err != nil {
+	var format func(string) (string, error)
+	if r.formatAgentResult != nil && finalAgentResult(e.State) {
+		format = func(text string) (string, error) { return r.formatAgentResult(ctx, text) }
+	}
+	body, formatErr := renderAgentResultBody(p, format)
+	// The formatter runs outside the inbox lock. Another producer can win
+	// while it runs; in that case the saved receipt and its body take precedence.
+	unlock, err := r.agentReceiveLock(ctx)
+	if err != nil {
+		return p, err
+	}
+	defer unlock()
+	if old, err := r.existingAgentResult(e, id); err != nil || old.ID != "" {
+		return old, err
+	}
+	if formatErr != nil {
+		return p, formatErr
+	}
+	p.Body = body
+	p.ParentReceived = r.Now().UTC().Format(time.RFC3339Nano)
+	if err := publish(filepath.Join(r.Config.Home, "agent-results", "records", id+".json"), p); err != nil {
 		return p, err
 	}
 	return p, nil
@@ -272,6 +305,21 @@ func agentResultBody(p AgentResultRecord) string {
 	if p.Body != "" {
 		return p.Body
 	}
+	// Legacy receipts with no stored presentation still use the original render.
+	body, _ := renderAgentResultBody(p, nil)
+	return body
+}
+
+func finalAgentResult(state string) bool {
+	switch state {
+	case "completed", "stopped", "rejected", "start_failed", "failed", "timeout", "cancelled", "lost", "parent_stopped":
+		return true
+	default:
+		return false
+	}
+}
+
+func renderAgentResultBody(p AgentResultRecord, format func(string) (string, error)) (string, error) {
 	state := "継続中"
 	if p.Event.State == "completed" {
 		state = "完了"
@@ -280,13 +328,25 @@ func agentResultBody(p AgentResultRecord) string {
 	if p.Event.OwnerRequired {
 		decision = "必要（元の質問で扱います）"
 	}
-	body := fmt.Sprintf("状態: %s\n【PCの道具】担当の結果を親へ返しました（元ToDo %d）。\n結果: %s\n理由: %s\n残作業: %s\n次の処置: %s\n本人の判断: %s", state, p.Event.Todo, agentStateLabels[p.Event.State], agentReasonLabels[p.Event.Reason], agentRemainingLabels[p.Event.Remaining], agentNextLabels[p.Event.Next], decision)
+	preface := "この対象だけ回答を待ち、AI側はほかの作業を続けます。"
+	if !p.Event.OwnerRequired {
+		next := map[string]string{"none": "結果の記録を終えました。", "review_result": "保存した結果を確認して作業を続けます。", "retry": "同じ依頼の再開を進めます。", "wait_dependency": "先行作業が終わり次第、作業を再開します。"}[p.Event.Next]
+		preface = "AI側で" + next + "返信やPC操作は要りません。"
+	}
+	prose := []string{preface, "担当の結果を親へ返しました", agentReasonLabels[p.Event.Reason], agentRemainingLabels[p.Event.Remaining], agentNextLabels[p.Event.Next]}
+	if format != nil {
+		var err error
+		prose, err = formatAgentResultProse(prose, format)
+		if err != nil {
+			return "", err
+		}
+	}
+	body := fmt.Sprintf("状態: %s\n【PCの道具】%s（元ToDo %d）。\n結果: %s\n理由: %s\n残作業: %s\n次の処置: %s\n本人の判断: %s", state, prose[1], p.Event.Todo, agentStateLabels[p.Event.State], prose[2], prose[3], prose[4], decision)
 	if p.Event.OwnerRequired {
 		q := p.Event.OwnerQuestion
-		body = fmt.Sprintf("回答が必要：%s\n a: %s\n b: %s\n回答先: <%s>\nこの対象だけ回答を待ち、AI側はほかの作業を続けます。\n\n%s", q.Question, q.ChoiceA, q.ChoiceB, q.URL, body)
+		body = fmt.Sprintf("回答が必要：%s\n a: %s\n b: %s\n回答先: <%s>\n%s\n\n%s", q.Question, q.ChoiceA, q.ChoiceB, q.URL, prose[0], body)
 	} else {
-		next := map[string]string{"none": "結果の記録を終えました。", "review_result": "保存した結果を確認して作業を続けます。", "retry": "同じ依頼の再開を進めます。", "wait_dependency": "先行作業が終わり次第、作業を再開します。"}[p.Event.Next]
-		body = "対応不要です。AI側で" + next + "返信やPC操作は要りません。\n\n" + body
+		body = "対応不要です。" + prose[0] + "\n\n" + body
 	}
 	if p.Event.State == "item_deferred" {
 		capacity := "未計測"
@@ -303,7 +363,11 @@ func agentResultBody(p AgentResultRecord) string {
 		// parent receipt distinguishes separate events with the same prose.
 		body += "\n\n-# 結果記録: " + p.ID[:40]
 	}
-	return body
+	// The ordinary sender reserves 350 of Discord's 2000 UTF-16 units.
+	if format != nil && len(utf16.Encode([]rune(body))) > 1650 {
+		return "", errAgentResultFormat
+	}
+	return body, nil
 }
 func agentResultFiles(home, kind string) ([]string, error) {
 	entries, err := os.ReadDir(filepath.Join(home, "agent-results", kind))
@@ -425,7 +489,14 @@ func agentDeliveredBody(content, body string) bool {
 func (r *Runner) agentResultPhase(ctx context.Context, h *Health) {
 	work, cancel := context.WithTimeout(ctx, agentResultBudget)
 	defer cancel()
-	r.observeAgentResults(work, h)
+	deadline, _ := work.Deadline()
+	// Source checks can consume the entire tick when several jobs respond
+	// slowly. Leave time for delivery of already received results and for
+	// releasing the inbox lock or persisting the observation after expiry.
+	observeBudget := time.Until(deadline) - agentResultMinimumSendBudget - agentResultObservationSlack
+	observe, stopObserving := context.WithTimeout(work, observeBudget)
+	r.observeAgentResults(observe, h)
+	stopObserving()
 	ids, err := r.agentResultSlice("records", 16)
 	if err != nil {
 		h.Errors = append(h.Errors, "agent_result_queue_deferred")
@@ -458,6 +529,10 @@ func (r *Runner) agentResultPhase(ctx context.Context, h *Health) {
 			if err != nil || r.Now().Before(at) {
 				continue
 			}
+		}
+		if work.Err() != nil || time.Until(deadline) < agentResultMinimumSendBudget {
+			h.Errors = append(h.Errors, "agent_result_delivery_budget_deferred")
+			return
 		}
 		p.Attempts++
 		p.LastError = "delivery_unverified"
@@ -553,7 +628,7 @@ func (r *Runner) agentWatchSnapshot(parent context.Context, e AgentResultEvent) 
 	if guard == nil {
 		guard = historyReadGuard
 	}
-	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
+	ctx, cancel := context.WithTimeout(parent, agentWatchReadBudget)
 	defer cancel()
 	if !guard(ctx, path) {
 		return "", "", "", nil, false, errors.New("agent result source protected")
@@ -574,9 +649,9 @@ func (r *Runner) agentWatchSnapshot(parent context.Context, e AgentResultEvent) 
 		if json.Unmarshal(raw, &rows) != nil {
 			badItems = true
 		} else {
-			if len(rows) > 32 {
+			if len(rows) > agentResultItemLimit {
 				badItems = true
-				rows = rows[:32]
+				rows = rows[:agentResultItemLimit]
 			}
 			for _, row := range rows {
 				var item AgentDeferredItem
@@ -665,141 +740,221 @@ func (r *Runner) observeAgentResults(ctx context.Context, h *Health) {
 			h.Errors = append(h.Errors, "agent_watch_receipt_deferred")
 			continue
 		}
+		if !r.observeAgentWatch(ctx, h, id, path, w) {
+			break
+		}
 		if r.agentResultCursor("watches", id) != nil {
-			return
+			h.Errors = append(h.Errors, "agent_watch_cursor_deferred")
+			break
 		}
-		if w.Closed {
-			if r.archiveAgentFile("watches", "closed-watches", id) != nil {
-				h.Errors = append(h.Errors, "agent_watch_archive_deferred")
-			}
-			continue
+	}
+}
+
+// Return false when the observation needs to start first on the next tick
+// because the available time expired before it could finish.
+func (r *Runner) observeAgentWatch(ctx context.Context, h *Health, id, path string, w agentResultWatch) bool {
+	if w.Closed {
+		if r.archiveAgentFile("watches", "closed-watches", id) != nil {
+			h.Errors = append(h.Errors, "agent_watch_archive_deferred")
 		}
-		deadline, deadlineErr := time.Parse(time.RFC3339Nano, w.Deadline)
-		if deadlineErr != nil {
-			h.Errors = append(h.Errors, "agent_watch_deadline_deferred")
-			continue
+		return true
+	}
+	if w.PendingTerminal != nil {
+		r.completeAgentWatchTerminal(ctx, h, id, path, w)
+		return true
+	}
+	deadline, deadlineErr := time.Parse(time.RFC3339Nano, w.Deadline)
+	if deadlineErr != nil {
+		h.Errors = append(h.Errors, "agent_watch_deadline_deferred")
+		return true
+	}
+	sig, state, reason, items, badItems, err := r.agentWatchSnapshot(ctx, w.Event)
+	unreadable := err != nil
+	if unreadable {
+		h.Errors = append(h.Errors, "agent_watch_source_deferred")
+		if ctx.Err() != nil {
+			return false
 		}
-		sig, state, reason, items, badItems, err := r.agentWatchSnapshot(ctx, w.Event)
-		if badItems {
-			h.Errors = append(h.Errors, "agent_item_progress_invalid")
-			notice := w.Event
-			notice.Transition, notice.State, notice.Reason = "invalid-item-progress", "unverified", "item_progress_invalid"
-			notice.Remaining, notice.Next = "unverified", "review_result"
-			notice.OwnerRequired, notice.OwnerReply, notice.OwnerQuestion = false, false, AgentOwnerQuestion{}
-			if _, noticeErr := r.recordAgentResultWithin(ctx, notice); noticeErr != nil {
-				h.Errors = append(h.Errors, "agent_item_diagnostic_deferred")
-			}
-		}
-		unreadable := err != nil
-		if unreadable {
-			h.Errors = append(h.Errors, "agent_watch_source_deferred")
-			if ctx.Err() != nil {
-				return
-			}
-			// A refusal to observe is not evidence that the child failed.
-			sig, state, reason = canonicalHash("observation_unavailable"), "unverified", "observation_unavailable"
-		}
-		if !unreadable && (!w.StableWaitSignature || !w.DependencyWaitSignature) {
-			// The signature scheme changing is not evidence of a new stop.
-			if w.Signature != "" && (state == "capacity_wait" || state == "dependency_wait") {
-				sameOrUnknown := true
-				if len(w.Signature) >= 32 {
-					prior := w.Event
-					prior.Transition = fmt.Sprintf("observed-%d-%s", w.Generation, w.Signature[:32])
-					priorID := agentResultID(prior)
-					var saved AgentResultRecord
-					if readJSON(r.agentResultPath(priorID), 1<<20, &saved) == nil && saved.ID == priorID && saved.Domain == agentResultDomain && agentResultID(saved.Event) == priorID {
-						sameOrUnknown = saved.Event.State == state && saved.Event.Reason == reason
-					}
-				}
-				if sameOrUnknown {
-					w.Signature = sig
+		// A refusal to observe is not evidence that the child failed.
+		sig, state, reason = canonicalHash("observation_unavailable"), "unverified", "observation_unavailable"
+	}
+	if !unreadable && (!w.StableWaitSignature || !w.DependencyWaitSignature) {
+		// The signature scheme changing is not evidence of a new stop.
+		if w.Signature != "" && (state == "capacity_wait" || state == "dependency_wait") {
+			sameOrUnknown := true
+			if len(w.Signature) >= 32 {
+				prior := w.Event
+				prior.Transition = fmt.Sprintf("observed-%d-%s", w.Generation, w.Signature[:32])
+				priorID := agentResultID(prior)
+				var saved AgentResultRecord
+				if readJSON(r.agentResultPath(priorID), 1<<20, &saved) == nil && saved.ID == priorID && saved.Domain == agentResultDomain && agentResultID(saved.Event) == priorID {
+					sameOrUnknown = saved.Event.State == state && saved.Event.Reason == reason
 				}
 			}
-			w.StableWaitSignature = true
-			w.DependencyWaitSignature = true
-			if publish(path, w) != nil {
-				h.Errors = append(h.Errors, "agent_watch_baseline_deferred")
-				continue
+			if sameOrUnknown {
+				w.Signature = sig
 			}
 		}
-		for _, item := range items {
-			if ctx.Err() != nil {
-				return
-			}
-			e := agentDeferredEvent(w.Event, item)
-			baseline := false
-			for _, prior := range w.BaselineItems {
-				if e.Transition == prior {
-					baseline = true
-					break
-				}
-			}
-			if baseline {
-				continue
-			}
-			if _, itemErr := r.recordAgentResultWithin(ctx, e); itemErr != nil {
-				h.Errors = append(h.Errors, "agent_item_return_deferred")
-			}
+		w.StableWaitSignature = true
+		w.DependencyWaitSignature = true
+		if publish(path, w) != nil {
+			h.Errors = append(h.Errors, "agent_watch_baseline_deferred")
+			return true
 		}
-		expired := !w.WaitReported && !r.Now().Before(deadline) && (state == "" || state == "unverified" || state == "dependency_wait" || state == "capacity_wait")
-		if expired {
-			sig, state, reason = canonicalHash("result_wait_limit"), "unverified", "result_wait_limit"
-		}
-		// Observation failures and the wait deadline are parent notices, not
-		// transitions of the worker itself. Never replace its saved signature.
-		if !expired && (unreadable && w.ObservationReported || !unreadable && sig == w.Signature) {
-			continue
-		}
-		if !expired && !unreadable {
-			w.Generation++
-		}
-		if state != "" {
-			e := w.Event
-			e.Transition = fmt.Sprintf("observed-%d-%s", w.Generation, sig[:32])
-			if expired {
-				e.Transition = "result-wait-limit"
-			} else if unreadable {
-				e.Transition = fmt.Sprintf("observation-%d-%s", w.Generation, canonicalHash(w.Signature)[:24])
-			}
-			e.State = state
-			e.Reason = reason
-			e.Remaining = "unverified"
-			e.Next = "review_result"
-			e.OwnerRequired = false
-			e.OwnerReply = false
-			e.OwnerQuestion = AgentOwnerQuestion{}
-			if state == "completed" {
-				e.Remaining = "none"
-				e.Next = "none"
-			}
-			if state == "dependency_wait" {
-				e.Next = "wait_dependency"
-			}
-			if state == "capacity_wait" {
-				e.Next = "retry"
-			}
-			if _, err := r.recordAgentResultWithin(ctx, e); err != nil {
-				h.Errors = append(h.Errors, "agent_watch_return_deferred")
-				continue
-			}
-			if expired {
-				w.WaitReported = true
-			} else if unreadable {
-				w.ObservationReported = true
-			}
-			w.Closed = state != "dependency_wait" && state != "capacity_wait" && state != "unverified"
-		}
-		if !expired && !unreadable {
-			w.Signature = sig
-			w.ObservationReported = false
-		}
+	}
+	// Persist terminal observations and their item reports before any
+	// receipt lock or formatter can defer them to the next drain.
+	if finalAgentResult(state) && sig != w.Signature {
+		w.Generation++
+		w.PendingTerminal = &agentWatchTerminal{Event: w.observedResult(sig, state, reason), Signature: sig, PendingItems: items, InvalidItems: badItems}
 		if publish(path, w) != nil {
 			h.Errors = append(h.Errors, "agent_watch_commit_deferred")
-		} else if w.Closed {
-			if r.archiveAgentFile("watches", "closed-watches", id) != nil {
-				h.Errors = append(h.Errors, "agent_watch_archive_deferred")
+			return true
+		}
+		r.completeAgentWatchTerminal(ctx, h, id, path, w)
+		return true
+	}
+	for _, item := range items {
+		if ctx.Err() != nil {
+			return false
+		}
+		itemErr := r.recordAgentWatchItem(ctx, w, item)
+		if errors.Is(itemErr, errAgentResultConflict) {
+			badItems = true
+		} else if itemErr != nil {
+			h.Errors = append(h.Errors, "agent_item_return_deferred")
+		}
+	}
+	if badItems {
+		r.recordAgentItemDiagnostic(ctx, h, w.Event)
+	}
+	expired := !w.WaitReported && !r.Now().Before(deadline) && (state == "" || state == "unverified" || state == "dependency_wait" || state == "capacity_wait")
+	if expired {
+		sig, state, reason = canonicalHash("result_wait_limit"), "unverified", "result_wait_limit"
+	}
+	// Observation failures and the wait deadline are parent notices, not
+	// transitions of the worker itself. Never replace its saved signature.
+	if !expired && (unreadable && w.ObservationReported || !unreadable && sig == w.Signature) {
+		return true
+	}
+	if !expired && !unreadable {
+		w.Generation++
+	}
+	if state != "" {
+		e := w.observedResult(sig, state, reason)
+		if expired {
+			e.Transition = "result-wait-limit"
+		} else if unreadable {
+			e.Transition = fmt.Sprintf("observation-%d-%s", w.Generation, canonicalHash(w.Signature)[:24])
+		}
+		if _, err := r.recordAgentResultWithin(ctx, e); err != nil {
+			h.Errors = append(h.Errors, "agent_watch_return_deferred")
+			return ctx.Err() == nil
+		}
+		if expired {
+			w.WaitReported = true
+		} else if unreadable {
+			w.ObservationReported = true
+		}
+	}
+	if !expired && !unreadable {
+		w.Signature = sig
+		w.ObservationReported = false
+	}
+	if publish(path, w) != nil {
+		h.Errors = append(h.Errors, "agent_watch_commit_deferred")
+	}
+	return true
+}
+
+func (w agentResultWatch) observedResult(signature, state, reason string) AgentResultEvent {
+	e := w.Event
+	e.Transition = fmt.Sprintf("observed-%d-%s", w.Generation, signature[:32])
+	e.State, e.Reason = state, reason
+	e.OwnerRequired, e.OwnerReply, e.OwnerQuestion = false, false, AgentOwnerQuestion{}
+	e.Remaining, e.Next = "unverified", "review_result"
+	switch state {
+	case "completed":
+		e.Remaining, e.Next = "none", "none"
+	case "dependency_wait":
+		e.Next = "wait_dependency"
+	case "capacity_wait":
+		e.Next = "retry"
+	}
+	return e
+}
+
+func (r *Runner) recordAgentWatchItem(ctx context.Context, w agentResultWatch, item AgentDeferredItem) error {
+	e := agentDeferredEvent(w.Event, item)
+	if slices.Contains(w.BaselineItems, e.Transition) {
+		return nil
+	}
+	_, err := r.recordAgentResultWithin(ctx, e)
+	return err
+}
+
+func (r *Runner) recordAgentItemDiagnostic(ctx context.Context, h *Health, notice AgentResultEvent) bool {
+	h.Errors = append(h.Errors, "agent_item_progress_invalid")
+	notice.Transition, notice.State, notice.Reason = "invalid-item-progress", "unverified", "item_progress_invalid"
+	notice.Remaining, notice.Next = "unverified", "review_result"
+	notice.OwnerRequired, notice.OwnerReply, notice.OwnerQuestion = false, false, AgentOwnerQuestion{}
+	if _, err := r.recordAgentResultWithin(ctx, notice); err != nil {
+		h.Errors = append(h.Errors, "agent_item_diagnostic_deferred")
+		return false
+	}
+	return true
+}
+
+func (r *Runner) completeAgentWatchTerminal(ctx context.Context, h *Health, id, path string, w agentResultWatch) {
+	pending := w.PendingTerminal
+	if len(pending.PendingItems) > agentResultItemLimit || !shaPattern.MatchString(pending.Signature) || !finalAgentResult(pending.Event.State) ||
+		pending.Event != w.observedResult(pending.Signature, pending.Event.State, pending.Event.Reason) {
+		h.Errors = append(h.Errors, "agent_watch_receipt_deferred")
+		return
+	}
+	hadInvalid := pending.InvalidItems
+	remaining := pending.PendingItems[:0]
+	for _, item := range pending.PendingItems {
+		e := agentDeferredEvent(w.Event, item)
+		if !conversationID.MatchString(item.Transition) || validateAgentEvent(e) != nil || e.OwnerRequired && e.OwnerQuestion == (AgentOwnerQuestion{}) {
+			pending.InvalidItems = true
+			continue
+		}
+		if ctx.Err() != nil {
+			remaining = append(remaining, item)
+			continue
+		}
+		err := r.recordAgentWatchItem(ctx, w, item)
+		if errors.Is(err, errAgentResultConflict) {
+			pending.InvalidItems = true
+		} else if err != nil {
+			remaining = append(remaining, item)
+			h.Errors = append(h.Errors, "agent_item_return_deferred")
+		}
+	}
+	_, terminalErr := r.recordAgentResultWithin(ctx, pending.Event)
+	if terminalErr != nil {
+		h.Errors = append(h.Errors, "agent_watch_return_deferred")
+	}
+	if pending.InvalidItems && r.recordAgentItemDiagnostic(ctx, h, w.Event) {
+		pending.InvalidItems = false
+	}
+	if len(remaining) != 0 || terminalErr != nil || pending.InvalidItems {
+		if len(remaining) != len(pending.PendingItems) || hadInvalid != pending.InvalidItems {
+			pending.PendingItems = remaining
+			if publish(path, w) != nil {
+				h.Errors = append(h.Errors, "agent_watch_commit_deferred")
 			}
 		}
+		return
+	}
+	w.Signature, w.ObservationReported = pending.Signature, false
+	w.PendingTerminal, w.Closed = nil, true
+	if publish(path, w) != nil {
+		h.Errors = append(h.Errors, "agent_watch_commit_deferred")
+		return
+	}
+	if r.archiveAgentFile("watches", "closed-watches", id) != nil {
+		h.Errors = append(h.Errors, "agent_watch_archive_deferred")
 	}
 }

@@ -25,7 +25,7 @@ func TestAgentResultRecordDoesNotWaitForThePeriodicRunnerLockOrState(t *testing.
 	}
 	defer unlock()
 	var out bytes.Buffer
-	if code := agentResultCLI([]string{"--config", config, "record", "--input", input}, &out); code != 0 {
+	if code := agentResultCLI([]string{"--config", config, "record", "--input", input}, &out, nil); code != 0 {
 		t.Fatalf("parent could not save while supervisor was busy: %d %s", code, out.String())
 	}
 }

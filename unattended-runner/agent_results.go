@@ -71,17 +71,23 @@ type AgentResultRecord struct {
 	EffectiveNotify *bool            `json:"effective_notify,omitempty"`
 }
 type agentResultWatch struct {
-	Domain                  string           `json:"domain"`
-	Event                   AgentResultEvent `json:"event"`
-	Signature               string           `json:"signature"`
-	Closed                  bool             `json:"closed"`
-	Generation              uint64           `json:"generation"`
-	Deadline                string           `json:"result_deadline"`
-	BaselineItems           []string         `json:"baseline_item_transitions,omitempty"`
-	WaitReported            bool             `json:"wait_limit_reported,omitempty"`
-	ObservationReported     bool             `json:"observation_reported,omitempty"`
-	StableWaitSignature     bool             `json:"stable_wait_signature,omitempty"`
-	DependencyWaitSignature bool             `json:"dependency_wait_signature,omitempty"`
+	Domain                  string              `json:"domain"`
+	Event                   AgentResultEvent    `json:"event"`
+	Signature               string              `json:"signature"`
+	Closed                  bool                `json:"closed"`
+	Generation              uint64              `json:"generation"`
+	Deadline                string              `json:"result_deadline"`
+	BaselineItems           []string            `json:"baseline_item_transitions,omitempty"`
+	WaitReported            bool                `json:"wait_limit_reported,omitempty"`
+	ObservationReported     bool                `json:"observation_reported,omitempty"`
+	StableWaitSignature     bool                `json:"stable_wait_signature,omitempty"`
+	DependencyWaitSignature bool                `json:"dependency_wait_signature,omitempty"`
+	PendingTerminal         *agentWatchTerminal `json:"pending_terminal,omitempty"`
+}
+
+type agentWatchTerminal struct {
+	Event     AgentResultEvent `json:"event"`
+	Signature string           `json:"signature"`
 }
 
 var agentStateLabels = map[string]string{
@@ -713,6 +719,10 @@ func (r *Runner) observeAgentResults(ctx context.Context, h *Health) {
 			}
 			continue
 		}
+		if w.PendingTerminal != nil {
+			r.completeAgentWatchTerminal(ctx, h, id, path, w)
+			continue
+		}
 		deadline, deadlineErr := time.Parse(time.RFC3339Nano, w.Deadline)
 		if deadlineErr != nil {
 			h.Errors = append(h.Errors, "agent_watch_deadline_deferred")
@@ -794,29 +804,22 @@ func (r *Runner) observeAgentResults(ctx context.Context, h *Health) {
 			w.Generation++
 		}
 		if state != "" {
-			e := w.Event
-			e.Transition = fmt.Sprintf("observed-%d-%s", w.Generation, sig[:32])
+			e := w.observedResult(sig, state, reason)
 			if expired {
 				e.Transition = "result-wait-limit"
 			} else if unreadable {
 				e.Transition = fmt.Sprintf("observation-%d-%s", w.Generation, canonicalHash(w.Signature)[:24])
 			}
-			e.State = state
-			e.Reason = reason
-			e.Remaining = "unverified"
-			e.Next = "review_result"
-			e.OwnerRequired = false
-			e.OwnerReply = false
-			e.OwnerQuestion = AgentOwnerQuestion{}
-			if state == "completed" {
-				e.Remaining = "none"
-				e.Next = "none"
-			}
-			if state == "dependency_wait" {
-				e.Next = "wait_dependency"
-			}
-			if state == "capacity_wait" {
-				e.Next = "retry"
+			if finalAgentResult(state) {
+				// Keep the exact transition before formatting can fail. The job
+				// may already be on another attempt by the next observation.
+				w.PendingTerminal = &agentWatchTerminal{Event: e, Signature: sig}
+				if publish(path, w) != nil {
+					h.Errors = append(h.Errors, "agent_watch_commit_deferred")
+					continue
+				}
+				r.completeAgentWatchTerminal(ctx, h, id, path, w)
+				continue
 			}
 			if _, err := r.recordAgentResultWithin(ctx, e); err != nil {
 				h.Errors = append(h.Errors, "agent_watch_return_deferred")
@@ -827,7 +830,6 @@ func (r *Runner) observeAgentResults(ctx context.Context, h *Health) {
 			} else if unreadable {
 				w.ObservationReported = true
 			}
-			w.Closed = state != "dependency_wait" && state != "capacity_wait" && state != "unverified"
 		}
 		if !expired && !unreadable {
 			w.Signature = sig
@@ -835,10 +837,45 @@ func (r *Runner) observeAgentResults(ctx context.Context, h *Health) {
 		}
 		if publish(path, w) != nil {
 			h.Errors = append(h.Errors, "agent_watch_commit_deferred")
-		} else if w.Closed {
-			if r.archiveAgentFile("watches", "closed-watches", id) != nil {
-				h.Errors = append(h.Errors, "agent_watch_archive_deferred")
-			}
 		}
+	}
+}
+
+func (w agentResultWatch) observedResult(signature, state, reason string) AgentResultEvent {
+	e := w.Event
+	e.Transition = fmt.Sprintf("observed-%d-%s", w.Generation, signature[:32])
+	e.State, e.Reason = state, reason
+	e.OwnerRequired, e.OwnerReply, e.OwnerQuestion = false, false, AgentOwnerQuestion{}
+	e.Remaining, e.Next = "unverified", "review_result"
+	switch state {
+	case "completed":
+		e.Remaining, e.Next = "none", "none"
+	case "dependency_wait":
+		e.Next = "wait_dependency"
+	case "capacity_wait":
+		e.Next = "retry"
+	}
+	return e
+}
+
+func (r *Runner) completeAgentWatchTerminal(ctx context.Context, h *Health, id, path string, w agentResultWatch) {
+	pending := w.PendingTerminal
+	if !shaPattern.MatchString(pending.Signature) || !finalAgentResult(pending.Event.State) ||
+		pending.Event != w.observedResult(pending.Signature, pending.Event.State, pending.Event.Reason) {
+		h.Errors = append(h.Errors, "agent_watch_receipt_deferred")
+		return
+	}
+	if _, err := r.recordAgentResultWithin(ctx, pending.Event); err != nil {
+		h.Errors = append(h.Errors, "agent_watch_return_deferred")
+		return
+	}
+	w.Signature, w.ObservationReported = pending.Signature, false
+	w.PendingTerminal, w.Closed = nil, true
+	if publish(path, w) != nil {
+		h.Errors = append(h.Errors, "agent_watch_commit_deferred")
+		return
+	}
+	if r.archiveAgentFile("watches", "closed-watches", id) != nil {
+		h.Errors = append(h.Errors, "agent_watch_archive_deferred")
 	}
 }

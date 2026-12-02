@@ -133,6 +133,115 @@ func TestAgentResultObservationRefusalReturnsUnknownOnceWithoutRewritingChild(t 
 	}
 }
 
+func TestAgentResultDrainKeepsObservedFailureAcrossJobGenerations(t *testing.T) {
+	r, _ := fixture(t)
+	r.JobsPath = filepath.Join(t.TempDir(), "jobs")
+	r.AgentResultGuard = func(context.Context, string) bool { return true }
+	event := resultEvent()
+	event.Source, event.Child = "codex_jobs", "worker-3257"
+	path := filepath.Join(r.JobsPath, event.Child, "job.json")
+	saveJob := func(job map[string]any) {
+		t.Helper()
+		job["id"] = event.Child
+		if err := publish(path, job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saveJob(map[string]any{"status": "running", "attempt": 1})
+	if err := r.watchAgentResult(event); err != nil {
+		t.Fatal(err)
+	}
+	watchID := agentWatchID(event)
+	saveJob(map[string]any{
+		"status": "failed", "attempt": 1, "finished_at": r.Now().Format(time.RFC3339Nano),
+		"last_message": "保存済みの原文", "source_url": "https://example.invalid/failed", "signature": "first-fixture-signature",
+	})
+	failedInput, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signature, _, _, _, _, err := r.agentWatchSnapshot(context.Background(), event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	event.State, event.Reason, event.Remaining = "failed", "execution_failed", "unverified"
+	event.Transition = "observed-1-" + signature[:32]
+	id := agentResultID(event)
+	r.formatAgentResult = func(context.Context, string) (string, error) {
+		return "", errAgentResultFormat
+	}
+	r.Run = func(context.Context, string, ...string) (string, error) {
+		t.Fatal("drain tried to deliver before formatting succeeded")
+		return "", nil
+	}
+	r.agentResultPhase(context.Background(), &Health{})
+	if _, err := os.Stat(r.agentResultPath(id)); !os.IsNotExist(err) {
+		t.Fatalf("failed formatting left a formal receipt: %v", err)
+	}
+	var watch agentResultWatch
+	if err := readJSON(r.agentWatchPath(watchID), 1<<20, &watch); err != nil || watch.Closed ||
+		watch.PendingTerminal == nil || watch.PendingTerminal.Event != event || watch.PendingTerminal.Signature != signature {
+		t.Fatalf("observed failure was not preserved before formatting: %v", err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != string(failedInput) {
+		t.Fatalf("drain changed the failed attempt input: %v", err)
+	}
+	saveJob(map[string]any{
+		"status": "succeeded", "attempt": 2, "last_message": "状態: 完了\n保存済みの原文",
+		"source_url": "https://example.invalid/result", "signature": "original-fixture-signature",
+	})
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	formatCalls, sendCalls := 0, 0
+	var sentBody string
+	restarted := &Runner{
+		Config: r.Config, State: r.State, Now: r.Now, JobsPath: r.JobsPath,
+		AgentResultGuard: func(context.Context, string) bool {
+			t.Fatal("drain reread a job with a saved terminal observation")
+			return false
+		},
+		formatAgentResult: func(_ context.Context, text string) (string, error) {
+			formatCalls++
+			return text, nil
+		},
+		Run: func(_ context.Context, sender string, args ...string) (string, error) {
+			sendCalls++
+			expected := "conversation-log-" + bytesHash([]byte("agent-result-" + id[:40]))[:32]
+			if sender != conversationSender || args[0] != "recovery-log" || argValue(args, "--request-id") != expected || argValue(args, "--thread") != event.Thread {
+				t.Fatalf("the observed failure lost its ordinary delivery ID or destination: %v", args)
+			}
+			body, err := os.ReadFile(argValue(args, "--body-file"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sendCalls > 1 && sentBody != string(body) {
+				t.Fatal("delivery retry changed the finalized body")
+			}
+			sentBody = string(body)
+			return "", errors.New("fixture lost the send response")
+		},
+	}
+	restarted.agentResultPhase(context.Background(), &Health{})
+	if receipt := restarted.mustAgentResult(t, id); receipt.Event != event || receipt.Body == "" || receipt.Body != sentBody || receipt.Verified != "" {
+		t.Fatalf("later generation displaced the observed failure: %#v", receipt)
+	}
+	if formatCalls != 1 || sendCalls != 1 {
+		t.Fatalf("observed failure was not formatted and attempted once: format=%d send=%d", formatCalls, sendCalls)
+	}
+	now := r.Now().Add(time.Hour)
+	restarted.Now = func() time.Time { return now }
+	restarted.agentResultPhase(context.Background(), &Health{})
+	if formatCalls != 1 || sendCalls != 2 {
+		t.Fatalf("delivery retry did not reuse the saved result: format=%d send=%d", formatCalls, sendCalls)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("drain changed the producer input: %v", err)
+	}
+}
+
 func TestAgentResultOrdinarySenderKeepsOnePostWhenResponseIsLost(t *testing.T) {
 	r, _ := fixture(t)
 	p, _ := r.recordAgentResult(resultEvent())

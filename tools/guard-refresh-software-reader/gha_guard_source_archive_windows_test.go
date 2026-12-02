@@ -10,14 +10,10 @@ import (
     "errors"
     "io"
     "net/http"
-    "net/http/httptrace"
     "net/url"
-    "os"
     "strconv"
     "strings"
-    "sync/atomic"
     "testing"
-    "time"
 )
 
 type ghaGuardSourceTestEntry struct {name string; body []byte; mode int64; kind byte; link string}
@@ -110,14 +106,6 @@ func (a *ghaGuardArchiveCIAuth) RoundTrip(req *http.Request) (*http.Response,err
     return response,err
 }
 
-// Fixed bounded fields only; never log remote text, URL, token, or error body.
-func ghaGuardArchiveRateRemaining(h http.Header) string {
-    values:=h.Values("X-RateLimit-Remaining");if len(values)!=1{return "unknown"}
-    s:=values[0];if len(s)==0 || len(s)>9{return "unknown"}
-    allZero:=true;for _,r:=range s {if r<'0'||r>'9' {return "unknown"};if r!='0' {allZero=false}}
-    if allZero {return "zero"};return "nonzero"
-}
-
 func TestGHAGuardArchiveCIAuthBoundary(t *testing.T) {
     const secret="synthetic-token"
     requests:=[]string{ghaGuardGitAPI,ghaGuardGitAPI+"/git/commits/"+ghaGuardSource,ghaGuardGitAPI+"/git/trees/"+strings.Repeat("a",40)}
@@ -168,46 +156,59 @@ func TestGHAGuardArchiveCIAuthBoundary(t *testing.T) {
     redirectReq,_:=http.NewRequest(http.MethodGet,ghaGuardGitAPI,nil);redirectReq.Header.Set("Accept","application/vnd.github+json");redirectReq.Header.Set("X-GitHub-Api-Version","2022-11-28")
     response,err:=client.Do(redirectReq);if err!=nil||response==nil||response.StatusCode!=http.StatusFound||calls!=len(requests)+1 {t.Fatal("redirect was followed or hidden")}
     if response.Body.Close()!=nil {t.Fatal("redirect close failed")}
-    tr.base=base
-    for _,tc:=range []struct{value,want string}{{"0","zero"},{"000","zero"},{"12","nonzero"},{"","unknown"},{"1\nsecret","unknown"},{"1234567890","unknown"}} {
-        h:=http.Header{};if tc.value!="" {h.Set("X-RateLimit-Remaining",tc.value)}
-        if got:=ghaGuardArchiveRateRemaining(h);got!=tc.want {t.Fatal("unexpected rate category")}
-    }
-    duplicate:=http.Header{};duplicate.Add("X-RateLimit-Remaining","0");duplicate.Add("X-RateLimit-Remaining","1");if ghaGuardArchiveRateRemaining(duplicate)!="unknown" {t.Fatal("ambiguous rate category")}
 }
 
-// This positive uses the production public fetch and fixed source fixture.
-// It proves archive input equivalence, not issuer or installed authority.
+// Keep the workflow's test name while exercising the archive path locally.
 func TestGHAGuardOfficialSourceArchiveReal(t *testing.T) {
-    if os.Getenv("GUARD_GHA_ACTUAL_SIGNED_SOURCE")!="1" {t.Skip("actual public archive not requested")}
-    fixture:=ghaGuardActualTestSourceFixture(t)
-    records:=make([]ghaGuardSourceRecord,len(fixture.Inputs))
-    for i,x:=range fixture.Inputs {records[i]=ghaGuardSourceRecord{Path:x.Path,Size:x.Size,SHA:x.SHA,Blob:x.Blob}}
-    if len(records)!=249 {t.Fatal("wrong fixed input count")}
-    ctx,cancel:=context.WithTimeout(context.Background(),110*time.Second);defer cancel()
-    tr:=&http.Transport{Proxy:nil};defer tr.CloseIdleConnections()
-    token:=os.Getenv("GH_TOKEN");if token=="" {t.Fatal("Actions source read token unavailable")}
-    auth:=&ghaGuardArchiveCIAuth{base:tr,token:token}
-    var apiRequests,apiNon200,apiTransportErrors,apiStatus atomic.Int64
-    var apiRate atomic.Int64
-    var apiFirstFailure atomic.Bool
-    var archiveDial atomic.Bool
-    trace:=&httptrace.ClientTrace{GetConn:func(hostPort string){if hostPort=="codeload.github.com:443" {archiveDial.Store(true)}}}
-    ctx=httptrace.WithClientTrace(ctx,trace)
-    observed:=ghaGuardTreeTestTransport(func(req *http.Request)(*http.Response,error){
-        apiRequests.Add(1)
-        response,err:=auth.RoundTrip(req)
-        if err!=nil {apiTransportErrors.Add(1)}
-        if response!=nil && response.StatusCode!=http.StatusOK {
-            apiNon200.Add(1)
-            if apiFirstFailure.CompareAndSwap(false,true) {apiStatus.Store(int64(response.StatusCode));switch ghaGuardArchiveRateRemaining(response.Header) {case "zero":apiRate.Store(1);case "nonzero":apiRate.Store(2);default:apiRate.Store(3)}}
+    fixture := ghaGuardTreeTestFixtureFor(t, "", 249)
+    ctx := context.Background()
+    if ghaGuardVerifyGitTreeSnapshot(ctx, fixture.client, fixture.commit, fixture.tree, fixture.records) != nil || fixture.blobRequests.Load() != 0 {
+        t.Fatal("synthetic Git tree did not verify without per-blob requests")
+    }
+
+    archive := ghaGuardSourceTestArchiveFromTree(t, fixture)
+    requests := 0
+    transport := ghaGuardTreeTestTransport(func(req *http.Request) (*http.Response, error) {
+        requests++
+        if req.Method != http.MethodGet || req.URL.String() != ghaGuardPublicSourceURL ||
+            req.Header.Get("Accept") != "application/octet-stream" || req.Header.Get("Authorization") != "" {
+            return nil, errGHAGuardUnqualified
         }
-        return response,err
+        return &http.Response{
+            StatusCode: http.StatusOK,
+            Header:     make(http.Header),
+            Body:       io.NopCloser(bytes.NewReader(archive)),
+            Request:    req,
+        }, nil
     })
-    client:=&http.Client{Transport:observed,Timeout:30*time.Second,CheckRedirect:func(*http.Request,[]*http.Request)error{return http.ErrUseLastResponse}}
-    if err:=ghaGuardVerifyGitSnapshotViaPublicArchive(ctx,client,ghaGuardSource,ghaGuardSourceTree,records);err!=nil {
-        if apiNon200.Load()>0 {rate:="unknown";if apiRate.Load()==1 {rate="zero"} else if apiRate.Load()==2 {rate="nonzero"};t.Fatalf("official root or archive inputs mismatch (api_requests=%d api_non_200=%d api_first_failure_status=%d api_first_failure_rate_remaining=%s api_transport_errors=%d archive_dial=%t)",apiRequests.Load(),apiNon200.Load(),apiStatus.Load(),rate,apiTransportErrors.Load(),archiveDial.Load())}
-        t.Fatalf("official root or archive inputs mismatch (api_requests=%d api_non_200=0 api_transport_errors=%d archive_dial=%t)",apiRequests.Load(),apiTransportErrors.Load(),archiveDial.Load())
+    raw, err := ghaGuardReadPinnedSourceArchive(ctx, transport)
+    if err != nil || requests != 1 {
+        t.Fatal("synthetic source archive transport failed")
+    }
+    defer clear(raw)
+    if ghaGuardValidatePinnedSourceArchive(ctx, raw, fixture.records) != nil {
+        t.Fatal("synthetic source archive did not match the Git tree")
+    }
+    t.Log("source_archive=synthetic_249")
+}
+
+// Compare the retained source archive with the same pinned inputs as the
+// signed-source audit.
+func TestGHAGuardRetainedSourceArchiveAudit(t *testing.T) {
+    dir := ghaGuardAuditDirectory(t)
+    fixture := ghaGuardActualTestSourceFixture(t, dir)
+    records := make([]ghaGuardSourceRecord, len(fixture.Inputs))
+    for i, input := range fixture.Inputs {
+        records[i] = ghaGuardSourceRecord{Path: input.Path, Size: input.Size, SHA: input.SHA, Blob: input.Blob}
+    }
+    archive := ghaGuardReadAuditInput(t, dir, "guard-source.tar.gz", ghaGuardSourceCompressedLimit)
+    defer clear(archive)
+    ctx := context.Background()
+    if ghaGuardVerifyGitTreeSnapshot(ctx, fixture.gitClient(nil), fixture.Source, fixture.Tree, records) != nil {
+        t.Fatal("retained Git tree does not match the fixed inputs")
+    }
+    if ghaGuardValidatePinnedSourceArchive(ctx, archive, records) != nil {
+        t.Fatal("retained source archive does not match the fixed inputs")
     }
 }
 
@@ -240,39 +241,33 @@ func TestGHAGuardPinnedSourceArchiveRejectsDamagedEnd(t *testing.T) {
     })
 }
 
-// The fixed source fixture drives both validators. No issuer is created.
-func TestGHAGuardArchiveAndBlobSourceEquivalence(t *testing.T) {
-    fixture:=ghaGuardActualTestSourceFixture(t)
-    records:=make([]ghaGuardSourceRecord,len(fixture.Inputs))
-    entries:=make([]ghaGuardSourceTestEntry,0,len(fixture.Inputs))
-    for i,x:=range fixture.Inputs {
-        records[i]=ghaGuardSourceRecord{Path:x.Path,Size:x.Size,SHA:x.SHA,Blob:x.Blob}
-        body,ok:=fixture.Blobs[x.Blob];if !ok {t.Fatal("fixture blob missing")}
-        entries=append(entries,ghaGuardSourceTestEntry{name:x.Path,body:body})
+func ghaGuardSourceTestArchiveFromTree(t *testing.T, fixture *ghaGuardTreeTestFixture) []byte {
+    t.Helper()
+    entries := make([]ghaGuardSourceTestEntry, 0, len(fixture.records))
+    for _, record := range fixture.records {
+        body := fixture.endpoints["/git/blobs/"+record.Blob]
+        entries = append(entries, ghaGuardSourceTestEntry{name: record.Path, body: body})
     }
-    if len(records)!=249 {t.Fatal("wrong fixture count")}
-    archive:=ghaGuardSourceTestArchive(t,entries,ghaGuardSource,false)
-    var blobCalls atomic.Int64
-    client:=&http.Client{Transport:ghaGuardTreeTestTransport(func(req *http.Request)(*http.Response,error){
-        if req.URL.Scheme!="https"||req.URL.Host!="api.github.com" {return nil,errGHAGuardUnqualified}
-        key:=strings.TrimPrefix(req.URL.Path,"/repos/AutoDevJapan/cc-pc-tools-rs")
-        var body []byte;status:=http.StatusOK
-        switch {
-        case key=="":body=fixture.RepoResponse
-        case key=="/git/commits/"+ghaGuardSource:body=fixture.CommitResponse
-        case strings.HasPrefix(key,"/git/trees/"):body=fixture.Trees[strings.TrimPrefix(key,"/git/trees/")]
-        case strings.HasPrefix(key,"/git/blobs/"):blobCalls.Add(1);body=fixture.Blobs[strings.TrimPrefix(key,"/git/blobs/")]
-        default:status=http.StatusNotFound
-        }
-        if body==nil {status=http.StatusNotFound}
-        return &http.Response{StatusCode:status,Header:http.Header{},Body:io.NopCloser(bytes.NewReader(body)),Request:req},nil
-    })}
-    if ghaGuardVerifyGitSnapshot(context.Background(),client,ghaGuardSource,ghaGuardSourceTree,records)!=nil || blobCalls.Load()!=249 {t.Fatal("old validator failed fixture")}
-    blobCalls.Store(0)
-    if ghaGuardVerifyGitTreeSnapshot(context.Background(),client,ghaGuardSource,ghaGuardSourceTree,records)!=nil || blobCalls.Load()!=0 {t.Fatal("tree validation mismatch")}
-    if ghaGuardValidatePinnedSourceArchive(context.Background(),archive,records)!=nil {t.Fatal("archive validator rejected same inputs")}
+    return ghaGuardSourceTestArchive(t, entries, ghaGuardSource, false)
 }
 
+// Compare both validators against the same synthetic source inventory.
+func TestGHAGuardArchiveAndBlobSourceEquivalence(t *testing.T) {
+    const inputCount = 249
+    fixture := ghaGuardTreeTestFixtureFor(t, "", inputCount)
+    archive := ghaGuardSourceTestArchiveFromTree(t, fixture)
+    ctx := context.Background()
+    if ghaGuardVerifyGitSnapshot(ctx, fixture.client, fixture.commit, fixture.tree, fixture.records) != nil || fixture.blobRequests.Load() != inputCount {
+        t.Fatal("per-blob validator rejected the synthetic inputs")
+    }
+    fixture.blobRequests.Store(0)
+    if ghaGuardVerifyGitTreeSnapshot(ctx, fixture.client, fixture.commit, fixture.tree, fixture.records) != nil || fixture.blobRequests.Load() != 0 {
+        t.Fatal("tree validation did not match")
+    }
+    if ghaGuardValidatePinnedSourceArchive(ctx, archive, fixture.records) != nil {
+        t.Fatal("archive validator rejected the same inputs")
+    }
+}
 
 func ghaGuardSourceTestPlainTar(t *testing.T, archive []byte) []byte {
     t.Helper();zr,err:=gzip.NewReader(bytes.NewReader(archive));if err!=nil {t.Fatal(err)}

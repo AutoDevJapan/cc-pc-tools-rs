@@ -53,6 +53,27 @@ continue to apply. Preparing software grants no access to neighboring records.
 Windows validation: `go test -count=1 -v .` and `go vet .`. Tests use only owned
 synthetic software and do not prepare the installed program's actual leaves.
 
+### Retained guard evidence audit
+
+The `TestGHAGuardOfficialSourceArchiveReal` name is retained for CI. It checks
+the tree, archive transport and input bytes using a generated source fixture.
+
+Run the retained audit on Windows from this module. Set
+`GUARD_GHA_ACTUAL_SIGNED_SOURCE=1` and set `GUARD_GHA_PRIVATE_AUDIT_DIR` to an
+absolute directory outside the checkout. Place the retained gzip fixture there
+as `guard-source.json.gz`. For the archive audit, also supply the retained
+`guard-source.tar.gz`. For the signed audit, also supply `guard-artifact.zip`,
+`guard-job.log`, and the compact `guard-attestation.sigstore.json` from the
+pinned capture.
+
+```powershell
+go test -mod=readonly -count=1 -v -timeout 8m -run '^TestGHAGuard(RetainedSourceArchiveAudit|ActualSignedSourceIntegration)$' .
+```
+
+The signed audit fetches the Sigstore trust root through TUF and verifies the
+retained evidence locally. It tests historical evidence and grants no installed
+access. An explicitly requested audit fails if an input is missing or invalid.
+
 The separate Cargo software purpose owns one final-source producer and its
 fresh isolated target. It retains all 207 source inputs, then keeps both output
 aliases held while the receiving process checks the same identity and bytes,

@@ -17,6 +17,7 @@ import (
     "net/http"
     "net/url"
     "os"
+    "path/filepath"
     "strings"
     "sync/atomic"
     "testing"
@@ -29,8 +30,6 @@ import (
 var ghaGuardActualWindowClosed = errors.New("guard_actual_window_closed")
 
 const ghaGuardActualEntryReserve = 8*time.Minute + 30*time.Second
-const ghaGuardActualPhaseReserve = 2*time.Minute + 30*time.Second
-const ghaGuardActualNetworkReserve = 3*time.Minute + 30*time.Second
 
 type ghaGuardActualFailureStage uint8
 const (
@@ -61,7 +60,6 @@ func ghaGuardActualNotExecuted(stage ghaGuardActualFailureStage,err error,x *gha
 func ghaGuardActualHasWindow(now,expiry time.Time,reserve time.Duration) bool {
     return reserve>0&&now.Before(expiry)&&expiry.Sub(now)>=reserve
 }
-func ghaGuardActualSkip(t *testing.T,reason string) {t.Helper();t.Skip("GUARD_ACTUAL_NOT_EXECUTED="+reason)}
 
 // Diagnostics contain fixed classifications, counts and SHA-256 values only.
 // Response bytes, URLs, credentials and lower-level error text are not printed.
@@ -191,25 +189,6 @@ func (a *ghaGuardActualTestAuth) RoundTrip(r *http.Request)(*http.Response,error
     return response,err
 }
 
-// The object transport observes only a status code and never carries a token.
-type ghaGuardActualTestObject struct { base http.RoundTripper; status int; cutoff time.Time; trace *ghaGuardActualWindowTrace }
-func (o *ghaGuardActualTestObject) RoundTrip(r *http.Request)(*http.Response,error) {
-    if o==nil||o.base==nil||r==nil||r.Header.Get("Authorization")!=""||r.Header.Get("Cookie")!="" {
-        if o!=nil&&o.trace!=nil {o.trace.hard.Store(true)}
-        return nil,errGHAGuardUnqualified
-    }
-    response,err:=ghaGuardActualTimedRoundTrip(r,o.base,o.cutoff,o.trace)
-    o.status=0;if response!=nil {o.status=response.StatusCode;o.trace.observeStatus(o.status,http.StatusOK)}
-    return response,err
-}
-
-// Read the public API response without authentication. The signed URL is used
-// only to check the server-provided identifier; it is never followed or logged.
-func ghaGuardActualTestBundle(ctx context.Context,cutoff time.Time,trace *ghaGuardActualWindowTrace,diag *ghaGuardActualBundleDiagnostic) ([]byte,error) {
-    transport:=&http.Transport{Proxy:nil};defer transport.CloseIdleConnections()
-    return ghaGuardActualTestBundleWithTransport(ctx,cutoff,trace,transport,diag)
-}
-
 // The test-only seam injects only the RoundTripper. The URL, headers, checks,
 // response bounds, digest and caller-owned result remain fixed below.
 func ghaGuardActualTestBundleWithTransport(ctx context.Context,cutoff time.Time,trace *ghaGuardActualWindowTrace,transport http.RoundTripper,diag *ghaGuardActualBundleDiagnostic) ([]byte,error) {
@@ -287,18 +266,81 @@ func ghaGuardActualSelectBundleWithDiagnostic(raw []byte,diag *ghaGuardActualBun
     return bundle,nil
 }
 
-func ghaGuardActualTestSourceFixture(t *testing.T) ghaGuardFixedSourceFixture {
+func ghaGuardAuditDirectory(t *testing.T) string {
+    t.Helper()
+    if os.Getenv("GUARD_GHA_ACTUAL_SIGNED_SOURCE") != "1" {
+        t.Skip("retained guard audit not requested")
+    }
+    dir := os.Getenv("GUARD_GHA_PRIVATE_AUDIT_DIR")
+    if !filepath.IsAbs(dir) {
+        t.Fatal("GUARD_GHA_PRIVATE_AUDIT_DIR must name an absolute directory")
+    }
+    return dir
+}
+
+func ghaGuardReadAuditInput(t *testing.T, dir, name string, limit int64) []byte {
+    t.Helper()
+    path := filepath.Join(dir, name)
+    info, err := os.Lstat(path)
+    if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
+        t.Fatalf("audit input %s missing or invalid", name)
+    }
+    file, err := os.Open(path)
+    if err != nil {
+        t.Fatalf("audit input %s unavailable", name)
+    }
+    data, readErr := io.ReadAll(io.LimitReader(file, limit+1))
+    closeErr := file.Close()
+    if readErr != nil || closeErr != nil || int64(len(data)) != info.Size() || int64(len(data)) > limit {
+        clear(data)
+        t.Fatalf("audit input %s unreadable or oversized", name)
+    }
+    return data
+}
+
+func ghaGuardActualTestSourceFixture(t *testing.T, dir string) ghaGuardFixedSourceFixture {
     t.Helper()
     var fixture ghaGuardFixedSourceFixture
-    file,err:=os.Open("testdata/guard-source-80c4.json.gz");if err!=nil{t.Fatal("fixed source fixture unavailable")}
-    compressed,readErr:=io.ReadAll(io.LimitReader(file,973011));closeErr:=file.Close()
-    if readErr!=nil||closeErr!=nil||len(compressed)!=973010||digest(compressed)!="f9c2c9550eb5c7c8f93e76d62a755521b5c9074d87b741e71b880f565a013482" {t.Fatal("fixed source fixture mismatch")}
+    compressed := ghaGuardReadAuditInput(t, dir, "guard-source.json.gz", 973010)
+    defer clear(compressed)
+    if len(compressed)!=973010||digest(compressed)!="f9c2c9550eb5c7c8f93e76d62a755521b5c9074d87b741e71b880f565a013482" {t.Fatal("fixed source fixture mismatch")}
     zr,err:=gzip.NewReader(bytes.NewReader(compressed));if err!=nil{t.Fatal("invalid source fixture")}
-    raw,readErr:=io.ReadAll(io.LimitReader(zr,4<<20+1));closeErr=zr.Close()
+    raw,readErr:=io.ReadAll(io.LimitReader(zr,4<<20+1));closeErr:=zr.Close()
+    defer clear(raw)
     if readErr!=nil||closeErr!=nil||len(raw)>4<<20 {t.Fatal("invalid source fixture")}
     dec:=json.NewDecoder(bytes.NewReader(raw));if dec.Decode(&fixture)!=nil||dec.Decode(new(any))!=io.EOF {t.Fatal("invalid source fixture")}
     if fixture.Repository.ID!=1406818713||fixture.Repository.FullName!="AutoDevJapan/cc-pc-tools-rs"||fixture.Source!=ghaGuardSource||fixture.Tree!=ghaGuardSourceTree||len(fixture.Trees)!=10||len(fixture.Blobs)!=248||len(fixture.Inputs)!=249 {t.Fatal("source fixture generation mismatch")}
     return fixture
+}
+
+func (f ghaGuardFixedSourceFixture) gitClient(readBlob func(string, []byte) []byte) *http.Client {
+    return &http.Client{Transport: ghaGuardTreeTestTransport(func(req *http.Request) (*http.Response, error) {
+        const repoPath = "/repos/AutoDevJapan/cc-pc-tools-rs"
+        if req.URL.Scheme != "https" || req.URL.Host != "api.github.com" || !strings.HasPrefix(req.URL.Path, repoPath) {
+            return nil, errGHAGuardUnqualified
+        }
+        key := strings.TrimPrefix(req.URL.Path, repoPath)
+        var body []byte
+        switch {
+        case key == "":
+            body = f.RepoResponse
+        case key == "/git/commits/"+f.Source:
+            body = f.CommitResponse
+        case strings.HasPrefix(key, "/git/trees/"):
+            body = f.Trees[strings.TrimPrefix(key, "/git/trees/")]
+        case strings.HasPrefix(key, "/git/blobs/"):
+            id := strings.TrimPrefix(key, "/git/blobs/")
+            body = f.Blobs[id]
+            if readBlob != nil {
+                body = readBlob(id, body)
+            }
+        }
+        status := http.StatusOK
+        if body == nil {
+            status = http.StatusNotFound
+        }
+        return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body)), Request: req}, nil
+    })}
 }
 
 // Construct a negative archive with unchanged manifest and a changed proof.
@@ -432,48 +474,58 @@ func TestGHAGuardActualDeadlineClassification(t *testing.T) {
     })
 }
 
-// The opt-in hosted acceptance uses live authenticated Actions metadata/log/ZIP
-// and the public signed bundle. The Git tree transport is a fixed public-source
-// fixture and the test authority is not a normal installed-owner capability.
+// Verify the retained capture with the original pins and real Sigstore trust.
+// The constructor receives synthetic server metadata for this test.
 func TestGHAGuardActualSignedSourceIntegration(t *testing.T) {
-    if os.Getenv("GUARD_GHA_ACTUAL_SIGNED_SOURCE")!="1" {t.Skip("actual signed-source acceptance not requested")}
-    expiry:=time.Date(2026,time.November,15,8,9,29,0,time.UTC)
-    if !ghaGuardActualHasWindow(time.Now().UTC(),expiry,ghaGuardActualEntryReserve) {ghaGuardActualSkip(t,"entry_window")}
-    token:=os.Getenv("GH_TOKEN");if token=="" {t.Fatal("existing Actions read token unavailable")}
-    ctx,cancel:=context.WithTimeout(context.Background(),6*time.Minute);defer cancel()
-    trace:=&ghaGuardActualWindowTrace{}
-    cutoff:=expiry.Add(-ghaGuardActualNetworkReserve)
-    var bundleDiag ghaGuardActualBundleDiagnostic
-    bundle,err:=ghaGuardActualTestBundle(ctx,cutoff,trace,&bundleDiag)
-    if err!=nil {
-        if ghaGuardActualNotExecuted(ghaGuardActualAcquisition,err,trace) {ghaGuardActualSkip(t,"acquisition_deadline")}
-        t.Fatalf("fixed public bundle acquisition failed: %s",bundleDiag.safeString())
-    }
+    dir := ghaGuardAuditDirectory(t)
+
+    fixture := ghaGuardActualTestSourceFixture(t, dir)
+    archive := ghaGuardReadAuditInput(t, dir, "guard-artifact.zip", ghaGuardArchiveLimit)
+    defer clear(archive)
+    log := ghaGuardReadAuditInput(t, dir, "guard-job.log", 8<<20)
+    defer clear(log)
+    bundle := ghaGuardReadAuditInput(t, dir, "guard-attestation.sigstore.json", 11619)
     defer clear(bundle)
-    apiTransport:=&http.Transport{Proxy:nil};defer apiTransport.CloseIdleConnections()
-    objectTransport:=&http.Transport{Proxy:nil};defer objectTransport.CloseIdleConnections()
-    apiTrace:=&ghaGuardActualTestAuth{base:apiTransport,token:token,cutoff:cutoff,trace:trace}
-    objectTrace:=&ghaGuardActualTestObject{base:objectTransport,cutoff:cutoff,trace:trace}
-    api:=&http.Client{Transport:apiTrace,Timeout:30*time.Second}
-    object:=&http.Client{Transport:objectTrace,Timeout:30*time.Second}
-    authority:=&ghaGuardEvidenceAuthority{client:api}
-    expectation:=ghaGuardActualExpectation()
-    material,err:=ghaGuardLiveAcquireWith(ctx,authority,object,expectation,bundle,ghaGuardFixedAttestationID)
-    if err!=nil||material==nil {
-        if ghaGuardActualNotExecuted(ghaGuardActualAcquisition,err,trace) {ghaGuardActualSkip(t,"acquisition_deadline")}
-        t.Fatalf("fixed acquisition failed: api_stage=%s api_status=%d object_status=%d",apiTrace.stage,apiTrace.status,objectTrace.status)
+
+    pub, err := ghaGuardPublicationFromLog(log)
+    if err != nil || pub.AttestationID != ghaGuardFixedAttestationID {
+        t.Fatal("retained job publication mismatch")
     }
-    defer clear(material.archive);defer clear(material.bundle);defer clear(material.jobLog)
-    if len(material.archive)!=14597045||digest(material.archive)!="681ae0e1356755a752addf0776ffdab48432fcb850f243d3989e7466e3076452"||len(material.jobLog)!=202632||digest(material.jobLog)!="9fb22330e10cb0586bd64af9ef8bea21ac613670ef1efc6fa0dbdfe5f32b2e19"||digest(material.bundle)!="c7c63a9adc5d342674e61116f732f4fd6dd1b82a8a039228ce80e9ff5fee85e1"||material.manifest.SourceManifestSHA!="aeeefe291c6a10a0f8d1bf1ee1a0952daf29dba87046596980c7c509c690f8c8" {t.Fatal("acquired bytes do not match fixed evidence")}
-    fixture:=ghaGuardActualTestSourceFixture(t)
-    if !ghaGuardActualHasWindow(time.Now().UTC(),expiry,ghaGuardActualPhaseReserve) {ghaGuardActualSkip(t,"phase_window")}
-    rootCtx,rootCancel:=context.WithTimeout(ctx,2*time.Minute)
-    opts:=tuf.DefaultOptions().WithDisableLocalCache().WithContext(rootCtx).WithFetcher(ghaGuardNewTUFRequestFetcher(rootCtx,&http.Client{}))
-    trusted,err:=root.FetchTrustedRootWithOptions(opts);rootCancel()
-    if err!=nil||trusted==nil {t.Fatal("trusted root unavailable")}
-    for _,fault:=range []string{"none","blob-mutated","blob-missing","bundle-mutated","archive-mutated","proof-mutated"} {
-        if !ghaGuardActualHasWindow(time.Now().UTC(),expiry,ghaGuardActualPhaseReserve) {ghaGuardActualSkip(t,"phase_window")}
-        windowInterrupted:=false
+    manifest, err := ghaGuardLiveCapture(archive, pub)
+    if err != nil {
+        t.Fatal("retained capture mismatch")
+    }
+    expectation := ghaGuardActualExpectation()
+    expectation.WorkflowID = 1
+    material := &ghaGuardAcquiredEvidence{
+        run: ghaGuardRun{RepositoryID: expectation.RepositoryID, HeadRepositoryID: expectation.HeadRepositoryID,
+            HeadSHA: expectation.ProducerRevision, WorkflowPath: expectation.WorkflowPath, Event: expectation.Event,
+            HeadBranch: "main", WorkflowID: expectation.WorkflowID, RunID: expectation.RunID,
+            RunAttempt: expectation.RunAttempt, Status: "completed", Conclusion: "success"},
+        job: ghaGuardJob{RunID: expectation.RunID, JobID: expectation.JobID, CheckRunID: expectation.CheckRunID,
+            RunAttempt: expectation.RunAttempt, Name: expectation.JobName, Status: "completed",
+            Conclusion: "success", UploadStepCompleted: true},
+        // The constructor requires fresh metadata. This is synthetic metadata
+        // for replay with pinned bytes, not a claim that the Actions artifact is live.
+        artifact: ghaGuardArtifact{RepositoryID: expectation.RepositoryID, HeadRepositoryID: expectation.HeadRepositoryID,
+            HeadSHA: expectation.ProducerRevision, RunID: expectation.RunID, ID: expectation.ArtifactID,
+            Name: expectation.ArtifactName, Size: int64(len(archive)), Digest: "sha256:" + pub.ArchiveSHA,
+            ExpiresAt: time.Now().Add(time.Hour)},
+        jobLog: log, workflowID: expectation.WorkflowID, workflowPath: expectation.WorkflowPath, workflowActive: true,
+        manifest: manifest, archive: archive, bundle: bundle,
+    }
+    if len(material.archive)!=14597045||digest(material.archive)!="681ae0e1356755a752addf0776ffdab48432fcb850f243d3989e7466e3076452"||len(material.jobLog)!=202632||digest(material.jobLog)!="9fb22330e10cb0586bd64af9ef8bea21ac613670ef1efc6fa0dbdfe5f32b2e19"||len(material.bundle)!=11619||digest(material.bundle)!="c7c63a9adc5d342674e61116f732f4fd6dd1b82a8a039228ce80e9ff5fee85e1"||material.manifest.SourceManifestSHA!="aeeefe291c6a10a0f8d1bf1ee1a0952daf29dba87046596980c7c509c690f8c8" {t.Fatal("acquired bytes do not match fixed evidence")}
+    ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+    defer cancel()
+    rootCtx, rootCancel := context.WithTimeout(ctx, 2*time.Minute)
+    opts := tuf.DefaultOptions().WithDisableLocalCache().WithContext(rootCtx).
+        WithFetcher(ghaGuardNewTUFRequestFetcher(rootCtx, &http.Client{}))
+    trusted, err := root.FetchTrustedRootWithOptions(opts)
+    rootCancel()
+    if err != nil || trusted == nil {
+        t.Fatal("Sigstore trusted root unavailable")
+    }
+    for _, fault := range []string{"none", "blob-mutated", "blob-missing", "bundle-mutated", "archive-mutated", "proof-mutated"} {
         ok:=t.Run(fault,func(t *testing.T){
             current:=*material
             current.archive=append([]byte(nil),material.archive...);current.bundle=append([]byte(nil),material.bundle...);current.jobLog=append([]byte(nil),material.jobLog...)
@@ -492,30 +544,24 @@ func TestGHAGuardActualSignedSourceIntegration(t *testing.T) {
                 encoded,err:=json.Marshal(publication);if err!=nil {t.Fatal("publication encoding failed")}
                 clear(current.jobLog);current.jobLog=append([]byte("2026-01-02T03:04:05.000Z guard_gha_publication_v1="),encoded...)
             }
-            if !ghaGuardActualHasWindow(time.Now().UTC(),expiry,ghaGuardActualPhaseReserve) {
-                windowInterrupted=true;t.Skip("GUARD_ACTUAL_NOT_EXECUTED=phase_window")
-            }
             var blobCalls,targetCalls atomic.Int64
-            sourceClient:=&http.Client{Transport:ghaGuardActualTestRT(func(req *http.Request)(*http.Response,error){
-                if req.URL.Scheme!="https"||req.URL.Host!="api.github.com" {return nil,errGHAGuardUnqualified}
-                key:=strings.TrimPrefix(req.URL.Path,"/repos/AutoDevJapan/cc-pc-tools-rs")
-                var body []byte;status:=http.StatusOK
-                switch {
-                case key=="":body=fixture.RepoResponse
-                case key=="/git/commits/"+ghaGuardSource:body=fixture.CommitResponse
-                case strings.HasPrefix(key,"/git/trees/"):body=fixture.Trees[strings.TrimPrefix(key,"/git/trees/")];if body==nil{status=http.StatusNotFound}
-                case strings.HasPrefix(key,"/git/blobs/"):
-                    blobCalls.Add(1);id:=strings.TrimPrefix(key,"/git/blobs/");body=fixture.Blobs[id]
-                    if id==fixture.Inputs[0].Blob {
-                        targetCalls.Add(1)
-                        if fault=="blob-missing"{status=http.StatusNotFound}
-                        if fault=="blob-mutated"{body=append([]byte(nil),body...);body[0]^=1}
-                    }
-                    if body==nil{status=http.StatusNotFound}
-                default:status=http.StatusNotFound
+            sourceClient := fixture.gitClient(func(id string, body []byte) []byte {
+                blobCalls.Add(1)
+                if id != fixture.Inputs[0].Blob {
+                    return body
                 }
-                return &http.Response{StatusCode:status,Header:make(http.Header),Body:io.NopCloser(bytes.NewReader(body)),Request:req},nil
-            })}
+                targetCalls.Add(1)
+                switch fault {
+                case "blob-missing":
+                    return nil
+                case "blob-mutated":
+                    changed := append([]byte(nil), body...)
+                    changed[0] ^= 1
+                    return changed
+                default:
+                    return body
+                }
+            })
             sourceCalls,signatureCalls:=0,0
             signatureControlPassed:=false
             sourceInterrupted,signatureInterrupted:=false,false
@@ -532,9 +578,8 @@ func TestGHAGuardActualSignedSourceIntegration(t *testing.T) {
                 if fault=="bundle-mutated" {
                     if ghaGuardVerifySignatureWithTrusted(ctx,trusted,bundle,payload,m)!=nil{return errGHAGuardUnqualified}
                     signatureControlPassed=true
-                    return ghaGuardVerifySignatureWithTrusted(ctx,trusted,signed,payload,m)
                 }
-                return ghaGuardVerifyActualSignature(ctx,signed,payload,m)
+                return ghaGuardVerifySignatureWithTrusted(ctx,trusted,signed,payload,m)
             }
             // The outer case deadline precedes the constructor's internal
             // two-minute deadline, so timeout cannot satisfy a negative case.
@@ -571,6 +616,5 @@ func TestGHAGuardActualSignedSourceIntegration(t *testing.T) {
             if err=owner.WaitClosed(closed);err!=nil {t.Fatal("candidate cleanup incomplete")}
         })
         if !ok {return}
-        if windowInterrupted {ghaGuardActualSkip(t,"phase_window")}
     }
 }

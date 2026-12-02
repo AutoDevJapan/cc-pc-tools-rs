@@ -53,7 +53,7 @@ func ghaGuardTreeTestMakeTree(t *testing.T, entries []ghaGuardGitTreeEntry) (str
     return id, reply
 }
 
-func ghaGuardTreeTestFixtureFor(t *testing.T, mode string) *ghaGuardTreeTestFixture {
+func ghaGuardTreeTestFixtureFor(t *testing.T, mode string, inputCount int) *ghaGuardTreeTestFixture {
     t.Helper()
     f := &ghaGuardTreeTestFixture{commit: strings.Repeat("c", 40), endpoints: make(map[string][]byte)}
     blob1, blob2, blob3 := []byte("module guard"), []byte("catalog data"), []byte("module dependency")
@@ -70,7 +70,21 @@ func ghaGuardTreeTestFixtureFor(t *testing.T, mode string) *ghaGuardTreeTestFixt
         f.endpoints["/git/trees/"+id] = body
         return id
     }
-    guardID:=mk([]ghaGuardGitTreeEntry{{Path:"go.mod",Mode:mode,Type:"blob",SHA:id1,Size:&n1},{Path:"owner_catalog.json",Mode:"100644",Type:"blob",SHA:id2,Size:&n2}})
+    guardFiles := []ghaGuardGitTreeEntry{
+        {Path: "go.mod", Mode: mode, Type: "blob", SHA: id1, Size: &n1},
+        {Path: "owner_catalog.json", Mode: "100644", Type: "blob", SHA: id2, Size: &n2},
+    }
+    for i := len(f.records); i < inputCount; i++ {
+        name := fmt.Sprintf("synthetic-%03d.go", i)
+        body := []byte(fmt.Sprintf("// synthetic source %d\npackage fixture\n", i))
+        size := int64(len(body))
+        blob := ghaGuardGitObjectID("blob", body)
+        guardFiles = append(guardFiles, ghaGuardGitTreeEntry{Path: name, Mode: "100644", Type: "blob", SHA: blob, Size: &size})
+        f.records = append(f.records, ghaGuardSourceRecord{Path: "repair-guard/" + name, Size: size, SHA: digest(body), Blob: blob})
+        f.endpoints["/git/blobs/"+blob] = body
+    }
+    sort.Slice(f.records, func(i, j int) bool { return f.records[i].Path < f.records[j].Path })
+    guardID := mk(guardFiles)
     depID:=mk([]ghaGuardGitTreeEntry{{Path:"go.mod",Mode:"100644",Type:"blob",SHA:id3,Size:&n3}})
     toolsID:=mk([]ghaGuardGitTreeEntry{{Path:"civ6-ci-contract",Mode:"040000",Type:"tree",SHA:depID}})
     f.tree=mk([]ghaGuardGitTreeEntry{{Path:"repair-guard",Mode:"040000",Type:"tree",SHA:guardID},{Path:"tools",Mode:"040000",Type:"tree",SHA:toolsID}})
@@ -95,7 +109,7 @@ func TestGHAGuardGitSnapshotRejectsUnboundInputs(t *testing.T) {
     for _, fault := range []string{"none","wrong-repo","wrong-commit","wrong-tree","tree-tamper","truncated","missing-tree-list","missing","extra","duplicate","wrong-mode","wrong-blob","wrong-size","wrong-sha256","bad-blob-body","oversize","cancelled"} {
         t.Run(fault,func(t *testing.T){
             fixtureMode:="";if fault=="wrong-mode" {fixtureMode="bad-input-mode"}
-            f:=ghaGuardTreeTestFixtureFor(t,fixtureMode)
+            f:=ghaGuardTreeTestFixtureFor(t,fixtureMode,3)
             records:=append([]ghaGuardSourceRecord(nil),f.records...)
             switch fault {
             case "wrong-repo":f.endpoints[""]=[]byte(`{"id":1}`)
@@ -123,7 +137,7 @@ func TestGHAGuardGitSnapshotRejectsUnboundInputs(t *testing.T) {
 }
 
 func TestGHAGuardGitSnapshotMidReadCancellation(t *testing.T) {
-    f:=ghaGuardTreeTestFixtureFor(t,"")
+    f:=ghaGuardTreeTestFixtureFor(t,"",3)
     base:=f.client.Transport
     ctx,cancel:=context.WithCancel(context.Background())
     f.client.Transport=ghaGuardTreeTestTransport(func(r *http.Request)(*http.Response,error){

@@ -24,6 +24,7 @@ fn real_go_state_bridge_fixture() {
         r#"{"domain":"discord-conversation-mode-v1","enabled":true}"#,
     )
     .unwrap();
+    write_runner_config(&root, &root);
     let body = root.join("source.txt");
     fs::write(&body, "固定の説明です。\r\n同じ本文を保持します。").unwrap();
     let proof = root.join("proof.json");
@@ -86,6 +87,17 @@ fn real_go_state_bridge_fixture() {
     }
 }
 
+fn write_runner_config(ask_home: &std::path::Path, runner_home: &std::path::Path) {
+    let config = ask_home.join("unattended/config.json");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(
+        config,
+        json!({"home":runner_home,"project":"cc-pc-tools-rs","since":"2026-10-13T01:00:00Z"})
+            .to_string(),
+    )
+    .unwrap();
+}
+
 fn sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -112,6 +124,7 @@ impl Fixture {
             r#"{"domain":"discord-conversation-mode-v1","enabled":true}"#,
         )
         .unwrap();
+        write_runner_config(root.path(), &root.path().join("unattended"));
         let body = root.path().join("source.txt");
         let normalized = "料金の内訳を補足します。\n必要性は利用実態で確認します。";
         fs::write(&body, normalized.replace('\n', "\r\n")).unwrap();

@@ -14,7 +14,7 @@ pub(crate) fn is_prose(body: &str) -> bool {
     // This general-purpose command also carries structured data and quotations.
     // Decision notices and standalone machine payloads keep their original bytes.
     !(text.is_empty()
-        || text.starts_with(['{', '<'])
+        || text.starts_with('{')
         || (text.starts_with('[') && serde_json::from_str::<serde_json::Value>(text).is_ok())
         || text.starts_with("#!")
         || text.starts_with("$ ")
@@ -22,7 +22,6 @@ pub(crate) fn is_prose(body: &str) -> bool {
         || text.contains("<!-- cc-decision")
         || text.contains("<discord-owner-answer")
         || text.contains("<discord-original-question")
-        || text.starts_with("受け取りました。")
         || crate::recovery_messages::log_requires_owner_action(body) != Ok(false))
 }
 

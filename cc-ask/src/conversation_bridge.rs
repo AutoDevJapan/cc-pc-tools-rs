@@ -20,6 +20,7 @@ const IMAGE_LIMIT: u64 = 10 * 1024 * 1024;
 const IMAGE_TOTAL_LIMIT: u64 = 23 * 1024 * 1024;
 const INVALID_MODE: &str = "新しい質問・報告の設定が不正です。設定を有効として扱いません";
 const INVALID_INPUT: &str = "新しい投稿の入力を読み取れないか、内容が不正です";
+const INVALID_RUNNER: &str = "新しい質問・報告のRunner設定を確認できません";
 const SAVE_FAILED: &str = "新しい投稿の入力を保存できません";
 const CHILD_FAILED: &str = "新しい質問・報告の処理が完了していません。同じ内容で再実行してください";
 const CLARIFICATION_FAILED: &str = "説明の送信を確認できませんでした。元の本文と要求を保持し、本人の現在の返信と配達記録を確認してください";
@@ -418,8 +419,39 @@ fn save_bytes(root: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
     install(file, path, &sha(bytes), bytes.len() as u64)
 }
 
-fn runner_args(home: &Path, command: &str) -> Result<Vec<String>> {
-    let config = home.join("unattended/config.json");
+struct RunnerStorage {
+    config: PathBuf,
+    home: PathBuf,
+    _lease: crate::project::QuestionSourceLease,
+}
+
+fn runner_storage(ask_home: &Path) -> Result<RunnerStorage> {
+    let config = ask_home.join("unattended/config.json");
+    // Keep the same Windows config in place until the Runner reads it.
+    let lease = crate::project::pin_plain_source(&config).map_err(|_| INVALID_RUNNER)?;
+    let properties: serde_json::Map<String, Value> =
+        serde_json::from_slice(&read_bounded(&config, INPUT_LIMIT)?)
+            .map_err(|_| INVALID_RUNNER)?;
+    let mut homes = properties
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("home"));
+    let home = homes
+        .next()
+        .and_then(|(_, value)| value.as_str())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or(INVALID_RUNNER)?;
+    if homes.next().is_some() {
+        return Err(INVALID_RUNNER.into());
+    }
+    Ok(RunnerStorage {
+        config,
+        home,
+        _lease: lease,
+    })
+}
+
+fn runner_args(config: &Path, command: &str) -> Result<Vec<String>> {
     Ok(vec![
         RUNNER.into(),
         "conversation".into(),
@@ -594,7 +626,6 @@ pub fn try_ask(home: &Path, effects: &mut dyn Effects, args: &AskArgs) -> Result
         (Some(item), Some(job)) if item > 0 && crate::core::valid_job(job) => Some((item, job)),
         _ => return Err(INVALID_INPUT.into()),
     };
-    let mut argv = runner_args(home, "ask")?;
     let text = body(&args.body_file)?;
     let validate_body = |body: &str| {
         ask_gate::enforce(&args.title, body, args.owner_only)?;
@@ -617,6 +648,8 @@ pub fn try_ask(home: &Path, effects: &mut dyn Effects, args: &AskArgs) -> Result
         return Err(INVALID_INPUT.into());
     }
     crate::recovery_messages::validate_followup_text(&decision_bytes)?;
+    let runner = runner_storage(home)?;
+    let mut argv = runner_args(&runner.config, "ask")?;
     let root = home.join("conversation-bridge");
     private_directory(&root)?;
     let scope = crate::question_images::Scope::from_decision(todo, &text, &decision);
@@ -645,10 +678,20 @@ pub fn try_ask(home: &Path, effects: &mut dyn Effects, args: &AskArgs) -> Result
     // rewrites a body for which it is the first caller.
     let text = if snapshots.is_empty() && crate::outbound_format::is_prose(&text) {
         let original_directory = root.join(&original_request);
+        let runner_body = runner
+            .home
+            .join("conversations")
+            .join(&original_request)
+            .join("question.txt");
         if actor.is_some() {
             // The Runner validates live actor ownership. A tentative caller
             // can reuse an existing choice but cannot make that choice here.
-            match formatted_body(&original_directory)? {
+            let saved = if saved_original(&runner_body, &text)? {
+                None
+            } else {
+                formatted_body(&original_directory)?
+            };
+            match saved {
                 Some(saved) => {
                     validate_body(&saved)?;
                     crate::outbound_format::validate(&text, &saved)?;
@@ -657,10 +700,6 @@ pub fn try_ask(home: &Path, effects: &mut dyn Effects, args: &AskArgs) -> Result
                 None => text,
             }
         } else {
-            let runner_body = home
-                .join("unattended/conversations")
-                .join(&original_request)
-                .join("question.txt");
             freeze_body(
                 &root,
                 &original_directory,
@@ -869,6 +908,7 @@ fn send_log(
     {
         return Err(INVALID_INPUT.into());
     }
+    let runner = runner_storage(home)?;
     let root = home.join("conversation-bridge");
     let check_only = clarification.is_some_and(|(_, check, _)| check);
     // Preflight reads caller files without creating any bridge snapshot. Its
@@ -899,14 +939,22 @@ fn send_log(
     };
     let original_request = request_for(text);
     let original_directory = root.join(&original_request);
-    let runner_body = home
-        .join("unattended/conversation-logs")
+    let runner_body = runner
+        .home
+        .join("conversation-logs")
         .join(format!("{original_request}.txt"));
     let format_report = crate::outbound_format::is_prose(text);
+    let raw_reserved = clarification.is_some()
+        && (saved_original(&original_directory.join("body.txt"), text)?
+            || saved_original(&runner_body, text)?);
     let frozen = if clarification.is_some() {
         // Use the already committed body on recovery. A signed first send is
         // verified against its exact input, without invoking the formatter.
-        formatted_body(&original_directory)?
+        if raw_reserved {
+            None
+        } else {
+            formatted_body(&original_directory)?
+        }
     } else if format_report {
         Some(freeze_body(
             &root,
@@ -933,7 +981,9 @@ fn send_log(
                 body_path.as_path()
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if frozen.is_some() {
+                if raw_reserved {
+                    &runner_body
+                } else if frozen.is_some() {
                     &formatted_path
                 } else {
                     source
@@ -941,7 +991,7 @@ fn send_log(
             }
             Err(_) => return Err(SAVE_FAILED.into()),
         };
-        let mut args = runner_args(home, "log")?;
+        let mut args = runner_args(&runner.config, "log")?;
         args.extend([
             "--request-id".into(),
             request.clone(),
@@ -985,7 +1035,7 @@ fn send_log(
     }
     private_directory(&directory)?;
     save_bytes(&root, &body_path, text.as_bytes())?;
-    let mut argv = runner_args(home, "log")?;
+    let mut argv = runner_args(&runner.config, "log")?;
     argv.extend([
         "--request-id".into(),
         request,
@@ -1051,13 +1101,15 @@ fn freeze_body(
         validate(body)?;
         crate::outbound_format::validate(source, body)
     };
+    if saved_original(runner_body, source)? {
+        // The Runner's existing request takes priority over a local candidate.
+        return Ok(source.to_owned());
+    }
     if let Some(body) = formatted_body(original_directory)? {
         validate_body(&body)?;
         return Ok(body);
     }
-    if saved_original(&original_directory.join("body.txt"), source)?
-        || saved_original(runner_body, source)?
-    {
+    if saved_original(&original_directory.join("body.txt"), source)? {
         // A previous bridge may already have sent or reserved the raw input.
         return Ok(source.to_owned());
     }

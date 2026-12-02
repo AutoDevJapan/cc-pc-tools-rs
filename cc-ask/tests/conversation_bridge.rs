@@ -41,7 +41,18 @@ impl Fixture {
             decision,
         };
         f.mode(r#"{"domain":"discord-conversation-mode-v1","enabled":true}"#);
+        f.runner_home(&f.root.path().join("unattended"));
         f
+    }
+    fn runner_home(&self, home: &Path) {
+        let config = self.root.path().join("unattended/config.json");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(
+            config,
+            json!({"home":home,"project":"cc-pc-tools-rs","since":"2026-10-13T01:00:00Z"})
+                .to_string(),
+        )
+        .unwrap();
     }
     fn mode(&self, value: &str) {
         fs::write(self.root.path().join("conversation-mode.json"), value).unwrap();
@@ -664,7 +675,6 @@ fn topic_log_preserves_structured_and_purpose_bound_bodies() {
         "回答が必要：2.4.1版を選びますか？\na: 選ぶ\nb: 見送る",
         "#!/bin/sh\nprintf '%s' '2.4.1版を確認してください。'",
         "$ printf '%s' '2.4.1版'",
-        "受け取りました。",
     ];
     let f = Fixture::new();
     let mut fake = Fake::default();
@@ -705,6 +715,56 @@ fn topic_log_retries_a_preexisting_unformatted_body() {
     assert!(fake.format_inputs.is_empty());
     assert_eq!(fake.bodies, [source.as_bytes(), source.as_bytes()]);
     assert_eq!(fake.calls[0].0, fake.calls[1].0);
+}
+
+#[test]
+fn reports_with_a_link_or_acknowledgement_prefix_still_format() {
+    let f = Fixture::new();
+    let mut fake = Fake::default();
+    for prefix in ["<https://example.invalid/2.4.1>", "受け取りました。"] {
+        let source = format!("{prefix}\nこのアプリの2.4.1版を確認しました。");
+        let formatted = format!("{prefix}\nこのアプリのバージョン2.4.1を確認しました。");
+        fake.format_result = Some(Ok(formatted.clone()));
+        fs::write(&f.body, &source).unwrap();
+        bridge::try_post(f.root.path(), &mut fake, "600", &f.body, false, &[]).unwrap();
+        assert_eq!(fake.format_inputs.last(), Some(&source));
+        assert_eq!(fake.bodies.last().unwrap(), formatted.as_bytes());
+    }
+    assert_eq!(fake.calls.len(), 2);
+    assert_eq!(fake.http_calls, 0);
+}
+
+#[test]
+fn pending_go_body_is_reused_from_the_configured_home() {
+    let prior = Fixture::new();
+    let mut seed = Fake::default();
+    bridge::try_post(prior.root.path(), &mut seed, "600", &prior.body, false, &[]).unwrap();
+    bridge::try_ask(prior.root.path(), &mut seed, &prior.ask()).unwrap();
+    let post_id = argument(&seed.calls[0].0, "--request-id");
+    let ask_id = argument(&seed.calls[1].0, "--request-id");
+
+    for folder in ["unattended", "separate runner state"] {
+        let f = Fixture::new();
+        let home = f.root.path().join(folder);
+        f.runner_home(&home);
+        let post = home.join("conversation-logs").join(format!("{post_id}.txt"));
+        let ask = home.join("conversations").join(ask_id).join("question.txt");
+        for (path, body) in [(post, &seed.bodies[0]), (ask, &seed.bodies[1])] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        let mut fake = Fake {
+            format_result: Some(Err("existing reservations must reuse their body".into())),
+            ..Fake::default()
+        };
+        bridge::try_post(f.root.path(), &mut fake, "600", &f.body, false, &[]).unwrap();
+        bridge::try_ask(f.root.path(), &mut fake, &f.ask()).unwrap();
+        assert!(fake.format_inputs.is_empty());
+        assert_eq!(fake.bodies, seed.bodies);
+        assert_eq!(argument(&fake.calls[0].0, "--request-id"), post_id);
+        assert_eq!(argument(&fake.calls[1].0, "--request-id"), ask_id);
+        assert_eq!(fake.http_calls, 0);
+    }
 }
 
 #[test]

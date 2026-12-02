@@ -43,7 +43,7 @@ mod native_question;
 pub use decision_lookup::lookup_decision;
 pub use native_question::{check_native_intent, NativeIntentArgs};
 const EMBEDS: u64 = 4;
-const TEXT_BYTES: usize = 128 * 1024;
+pub(crate) const TEXT_BYTES: usize = 128 * 1024;
 const LEDGER_BYTES: usize = 32 * 1024 * 1024;
 const IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const UPLOAD_BYTES: usize = 23 * 1024 * 1024;
@@ -1648,6 +1648,19 @@ fn title_input(text: &str, secrets: &SecretCheck) -> Result<String> {
         return Err("explicit recovery title must be 1..100 characters on one line".into());
     }
     Ok(text.into())
+}
+
+pub(crate) fn validate_question_title(text: &str) -> Result<()> {
+    title_input(text, &SecretCheck::new()).map(|_| ())
+}
+
+pub(crate) fn validate_question_body(text: &str) -> Result<()> {
+    let body = text.trim_start_matches('\u{feff}');
+    if text.len() > TEXT_BYTES || body.trim().is_empty() || body.contains('\0') {
+        return Err("invalid recovery question body".into());
+    }
+    SecretCheck::new().text(body)?;
+    no_mentions(body)
 }
 
 // One newly generated, visually inspected owner UI proposal has independent
@@ -3486,6 +3499,7 @@ fn execute(ctx: &mut Context, incoming: Request, images: &[Image]) -> Result<Val
 // question; a heading alone is insufficient. No-action wording always wins.
 pub(crate) fn report_declares_no_action(body: &str) -> bool {
     let first = body
+        .trim_start_matches('\u{feff}')
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
@@ -3502,7 +3516,11 @@ pub(crate) fn report_declares_no_action(body: &str) -> bool {
 }
 
 pub(crate) fn log_requires_owner_action(body: &str) -> Result<bool> {
-    let mut lines = body.lines().map(str::trim).filter(|line| !line.is_empty());
+    let mut lines = body
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
     let first = lines.next().unwrap_or("");
     if report_declares_no_action(body) {
         return Ok(false);

@@ -24,12 +24,18 @@ fn real_go_state_bridge_fixture() {
         r#"{"domain":"discord-conversation-mode-v1","enabled":true}"#,
     )
     .unwrap();
+    write_runner_config(&root, &root);
     let body = root.join("source.txt");
     fs::write(&body, "固定の説明です。\r\n同じ本文を保持します。").unwrap();
     let proof = root.join("proof.json");
     fs::write(&proof, r#"{"fixture":"cross-layer-proof"}"#).unwrap();
     struct GoState(std::ffi::OsString);
     impl Effects for GoState {
+        fn format_outbound_body(&mut self, body: &str) -> Result<String> {
+            assert!(std::env::var_os("CLARIFICATION_BAD_RUNNER_CONFIG").is_none());
+            Ok(body.to_owned())
+        }
+
         fn http(&mut self, _: &str, _: &str, _: Option<&Value>, _: bool) -> Result<Value> {
             Err("no HTTP in cross-layer fixture".into())
         }
@@ -69,6 +75,15 @@ fn real_go_state_bridge_fixture() {
         }
     }
     let mut runner = GoState(go_test);
+    if std::env::var_os("CLARIFICATION_BAD_RUNNER_CONFIG").is_some() {
+        let config = root.join("unattended/config.json");
+        let mut value: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        value["notify_config"] = json!(123);
+        fs::write(config, value.to_string()).unwrap();
+        assert!(bridge::try_post(&root, &mut runner, "610", &body, false, &[]).is_err());
+        assert!(!root.join("conversation-bridge").exists());
+        return;
+    }
     if std::env::var_os("CLARIFICATION_SEED_FAILED_LOG").is_some() {
         assert!(bridge::try_post(&root, &mut runner, "610", &body, false, &[]).is_err());
     }
@@ -80,6 +95,23 @@ fn real_go_state_bridge_fixture() {
         assert_eq!(result["delivery"], "verified");
         assert_eq!(result["message_id"], "620");
     }
+}
+
+fn write_runner_config(ask_home: &std::path::Path, runner_home: &std::path::Path) {
+    let config = ask_home.join("unattended/config.json");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let destination = config.with_file_name("destination.json");
+    fs::write(
+        &destination,
+        r#"{"guild_id":"100","task_channel_id":"200","owner_user_id":"300","application_id":"400"}"#,
+    )
+    .unwrap();
+    fs::write(
+        config,
+        json!({"home":runner_home,"project":"cc-pc-tools-rs","since":"2026-10-13T01:00:00Z","notify_config":destination})
+            .to_string(),
+    )
+    .unwrap();
 }
 
 fn sha(bytes: &[u8]) -> String {
@@ -108,6 +140,7 @@ impl Fixture {
             r#"{"domain":"discord-conversation-mode-v1","enabled":true}"#,
         )
         .unwrap();
+        write_runner_config(root.path(), &root.path().join("unattended"));
         let body = root.path().join("source.txt");
         let normalized = "料金の内訳を補足します。\n必要性は利用実態で確認します。";
         fs::write(&body, normalized.replace('\n', "\r\n")).unwrap();
@@ -187,11 +220,23 @@ struct Runner {
 }
 
 impl Effects for Runner {
+    fn format_outbound_body(&mut self, body: &str) -> Result<String> {
+        Ok(body.to_owned())
+    }
+
     fn http(&mut self, _: &str, _: &str, _: Option<&Value>, _: bool) -> Result<Value> {
         Err("the bridge must delegate authenticated inspection to its runner".into())
     }
 
     fn run(&mut self, args: &[String], _: u64) -> Result<Output> {
+        if args.get(4).is_some_and(|value| value == "check-config") {
+            let config: Value =
+                serde_json::from_slice(&fs::read(arg(args, "--config")).unwrap()).unwrap();
+            return Ok(Output {
+                stdout: json!({"domain":"discord-conversation-config-v1","home":config["home"]}).to_string(),
+                ..Default::default()
+            });
+        }
         let checking = args.iter().any(|value| value == "--check-only");
         if checking {
             self.checks.push((args.to_vec(), self.storage.exists()));
@@ -358,7 +403,9 @@ fn failed_clarification_reports_inspection_without_exposing_child_errors_or_retr
             Err("not used".into())
         }
         fn run(&mut self, args: &[String], timeout: u64) -> Result<Output> {
-            if args.iter().any(|arg| arg == "--check-only") {
+            if args.get(4).is_some_and(|value| value == "check-config")
+                || args.iter().any(|arg| arg == "--check-only")
+            {
                 self.0.run(args, timeout)
             } else {
                 self.0.sends.push(args.to_vec());

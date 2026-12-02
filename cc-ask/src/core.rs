@@ -59,6 +59,9 @@ pub trait Effects {
         discord: bool,
     ) -> Result<Value>;
     fn run(&mut self, argv: &[String], timeout_s: u64) -> Result<Output>;
+    fn format_outbound_body(&mut self, _body: &str) -> Result<String> {
+        Err("GoDD Unslopを実行できません".into())
+    }
     /// Repository-label probes must share the guard's non-injected Git view.
     fn repository_probe(&mut self, argv: &[String], timeout_s: u64) -> Result<Output> {
         self.run(argv, timeout_s)
@@ -893,6 +896,9 @@ impl Effects for RealEffects {
     }
     fn run(&mut self, argv: &[String], timeout_s: u64) -> Result<Output> {
         run_hidden(argv, timeout_s)
+    }
+    fn format_outbound_body(&mut self, body: &str) -> Result<String> {
+        crate::outbound_format::run(body)
     }
     fn repository_probe(&mut self, argv: &[String], timeout_s: u64) -> Result<Output> {
         run_hidden_captured_mode(argv, timeout_s, &[], true, read_hidden_text)

@@ -743,6 +743,94 @@ fn reports_with_a_link_or_acknowledgement_prefix_still_format() {
 }
 
 #[test]
+fn log_and_post_format_prose_with_literal_decision_markers() {
+    let f = Fixture::new();
+    let mut fake = Fake::default();
+    let examples = [
+        "記入例は `<!-- cc-decision {\"todo_id\":42} -->` です。",
+        "> ```html\n> <!-- cc-decision {\"todo_id\":42} -->\n> ```",
+    ];
+    for example in examples {
+        let source = format!("このアプリの2.4.1版を確認しました。\n\n{example}");
+        let expected = format!("このアプリのバージョン2.4.1を確認しました。\n\n{example}");
+        fake.format_result = Some(Ok(expected.clone()));
+        fs::write(&f.body, &source).unwrap();
+        let inputs = fake.format_inputs.len();
+        let sends = fake.bodies.len();
+        bridge::try_log(f.root.path(), &mut fake, "進捗", &source, None, false, &[]).unwrap();
+        bridge::try_post(f.root.path(), &mut fake, "600", &f.body, false, &[]).unwrap();
+        assert_eq!(fake.format_inputs[inputs..], [source.as_str(); 2]);
+        assert_eq!(fake.bodies[sends..], [expected.as_bytes(); 2]);
+
+        let decision = format!("{source}\n\n<!-- cc-decision {{\"todo_id\":42}} -->");
+        fs::write(&f.body, &decision).unwrap();
+        bridge::try_log(f.root.path(), &mut fake, "進捗", &decision, None, false, &[]).unwrap();
+        bridge::try_post(f.root.path(), &mut fake, "600", &f.body, false, &[]).unwrap();
+        assert_eq!(fake.format_inputs.len(), inputs + 2);
+        assert_eq!(fake.bodies[sends + 2..], [decision.as_bytes(); 2]);
+    }
+    assert_eq!(fake.http_calls, 0);
+}
+
+#[test]
+fn invalid_runner_scope_leaves_the_first_valid_body_unreserved() {
+    let f = Fixture::new();
+    let source = "このアプリの2.4.1版を確認しました。";
+    let formatted = "このアプリのバージョン2.4.1を確認しました。";
+    fs::write(&f.body, source).unwrap();
+    let cfg = f.root.path().join("unattended/config.json");
+    let home = f.root.path().join("runner home");
+    let mut fake = Fake {
+        format_result: Some(Ok("無効な設定で固定してはいけない本文です。".into())),
+        error: true,
+        ..Fake::default()
+    };
+
+    for (project, since) in [
+        ("unrelated", "2026-10-13T01:00:00Z"),
+        ("cc-pc-tools-rs", "invalid"),
+        ("cc-pc-tools-rs", "2026-10-13 01:00:00Z"),
+        ("cc-pc-tools-rs", "2026-10-13T01:00:60Z"),
+        ("cc-pc-tools-rs", "2026-10-12T23:59:59.999999999Z"),
+        ("cc-pc-tools-rs", "2099-01-01T00:00:00Z"),
+    ] {
+        fs::write(
+            &cfg,
+            json!({"home": &home, "project": project, "since": since}).to_string(),
+        )
+        .unwrap();
+        assert!(
+            bridge::try_log(f.root.path(), &mut fake, "進捗", source, None, false, &[]).is_err()
+        );
+        assert!(bridge::try_post(f.root.path(), &mut fake, "600", &f.body, false, &[]).is_err());
+        assert!(bridge::try_ask(f.root.path(), &mut fake, &f.ask()).is_err());
+        assert!(fake.format_inputs.is_empty());
+        assert!(fake.calls.is_empty());
+        assert!(!f.root.path().join("conversation-bridge").exists());
+    }
+
+    fake.error = false;
+    fake.format_result = Some(Ok(formatted.into()));
+    for since in [
+        "2026-10-13T09:00:00.000000001+09:00",
+        "2026-10-13T1:00:00,1Z",
+        "2026-10-14T02:00:00+24:60",
+    ] {
+        fs::write(
+            &cfg,
+            json!({"Home": &home, "Project": "cc-pc-tools-rs", "Since": since}).to_string(),
+        )
+        .unwrap();
+        bridge::try_log(f.root.path(), &mut fake, "進捗", source, None, false, &[]).unwrap();
+        bridge::try_post(f.root.path(), &mut fake, "600", &f.body, false, &[]).unwrap();
+        bridge::try_ask(f.root.path(), &mut fake, &f.ask()).unwrap();
+    }
+    assert_eq!(fake.format_inputs, [source; 3]);
+    assert_eq!(fake.bodies, [formatted.as_bytes(); 9]);
+    assert_eq!(fake.http_calls, 0);
+}
+
+#[test]
 fn pending_go_body_is_reused_from_the_configured_home() {
     let prior = Fixture::new();
     let mut seed = Fake::default();

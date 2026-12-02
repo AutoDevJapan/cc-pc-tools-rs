@@ -4,6 +4,8 @@ use crate::{
     commands::AskArgs,
     core::{Effects, Result},
 };
+use chrono::{DateTime, NaiveDateTime, TimeDelta, TimeZone, Utc};
+use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -11,6 +13,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
 const DOMAIN: &str = "discord-conversation-mode-v1";
@@ -425,23 +428,62 @@ struct RunnerStorage {
     _lease: crate::project::QuestionSourceLease,
 }
 
+// Match the Go Runner's time.Parse(time.RFC3339) inputs, including the
+// one-digit hour, comma fractions and extended numeric offsets it accepts.
+fn runner_since(value: &str) -> Option<DateTime<Utc>> {
+    static SINCE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"\A(?P<local>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{1,2}:[0-9]{2}:[0-5][0-9])",
+            r"(?:[.,](?P<fraction>[0-9]+))?(?:Z|(?P<sign>[+-])(?P<hours>[0-9]{2}):(?P<minutes>[0-9]{2}))\z",
+        ))
+        .expect("Runner timestamp pattern is valid")
+    });
+    let fields = SINCE.captures(value)?;
+    let local = &fields["local"];
+    let local = match fields.name("fraction") {
+        Some(fraction) => format!("{local}.{}", fraction.as_str()),
+        None => local.to_owned(),
+    };
+    let local = NaiveDateTime::parse_from_str(&local, "%Y-%m-%dT%H:%M:%S%.f")
+        .ok()?
+        .and_utc();
+    let Some(sign) = fields.name("sign") else {
+        return Some(local);
+    };
+    let hours = fields["hours"].parse::<i64>().ok()?;
+    let minutes = fields["minutes"].parse::<i64>().ok()?;
+    if hours > 24 || minutes > 60 {
+        return None;
+    }
+    let offset = (60 * hours + minutes) * if sign.as_str() == "-" { -1 } else { 1 };
+    Some(local - TimeDelta::minutes(offset))
+}
+
 fn runner_storage(ask_home: &Path) -> Result<RunnerStorage> {
     let config = ask_home.join("unattended/config.json");
     // Keep the same Windows config in place until the Runner reads it.
     let lease = crate::project::pin_plain_source(&config).map_err(|_| INVALID_RUNNER)?;
     let properties: serde_json::Map<String, Value> =
-        serde_json::from_slice(&read_bounded(&config, INPUT_LIMIT)?)
-            .map_err(|_| INVALID_RUNNER)?;
-    let mut homes = properties
-        .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("home"));
-    let home = homes
-        .next()
-        .and_then(|(_, value)| value.as_str())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .ok_or(INVALID_RUNNER)?;
-    if homes.next().is_some() {
+        serde_json::from_slice(&read_bounded(&config, INPUT_LIMIT)?).map_err(|_| INVALID_RUNNER)?;
+    let field = |key: &str| {
+        let mut values = properties
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(key));
+        let value = values.next().and_then(|(_, value)| value.as_str());
+        if values.next().is_some() {
+            return Err(INVALID_RUNNER);
+        }
+        value.ok_or(INVALID_RUNNER)
+    };
+    let home = PathBuf::from(field("home")?);
+    let since = runner_since(field("since")?).ok_or(INVALID_RUNNER)?;
+    // Same scope and cutoff as unattended-runner/loadConversationRunner.
+    let cutoff = Utc.with_ymd_and_hms(2026, 10, 13, 0, 0, 0).unwrap();
+    if !home.is_absolute()
+        || field("project")? != "cc-pc-tools-rs"
+        || since < cutoff
+        || since > Utc::now()
+    {
         return Err(INVALID_RUNNER.into());
     }
     Ok(RunnerStorage {

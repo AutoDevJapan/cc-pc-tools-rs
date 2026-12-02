@@ -49,11 +49,19 @@ fn carries_original_text(text: &str) -> bool {
                 continue;
             }
         }
-        if ["<!-- cc-decision", "<discord-owner-answer", "<discord-original-question"]
-            .iter()
-            .any(|marker| line.contains(marker))
-        {
-            return true;
+        // A quoted line (including a quoted fence) is literal content here.
+        // Match transport markers only outside inline code in unquoted text.
+        let markers = [
+            "<!-- cc-decision",
+            "<discord-owner-answer",
+            "<discord-original-question",
+        ];
+        let has_marker = |line: &str| markers.iter().any(|marker| line.contains(marker));
+        if !line.starts_with('>') && has_marker(line) {
+            let prose = crate::core::without_inline_code(line);
+            if has_marker(&prose) {
+                return true;
+            }
         }
     }
     false

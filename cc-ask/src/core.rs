@@ -2457,7 +2457,7 @@ pub(crate) fn question_prose(line: &str) -> String {
         .into_owned()
 }
 
-fn without_inline_code(line: &str) -> String {
+pub(crate) fn without_inline_code(line: &str) -> String {
     let mut prose = String::new();
     let bytes = line.as_bytes();
     let mut cursor = 0;

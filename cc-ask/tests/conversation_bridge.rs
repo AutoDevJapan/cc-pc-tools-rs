@@ -84,6 +84,8 @@ struct Fake {
     bodies: Vec<Vec<u8>>,
     format_inputs: Vec<String>,
     format_result: Option<Result<String>>,
+    config_rejected: bool,
+    config_checks: usize,
     attachments: Vec<Vec<u8>>,
     output: Option<Output>,
     error: bool,
@@ -308,6 +310,23 @@ impl Effects for Fake {
         Err("bridge must not use HTTP".into())
     }
     fn run(&mut self, args: &[String], timeout: u64) -> Result<Output> {
+        if args.get(4).is_some_and(|value| value == "check-config") {
+            assert_eq!(timeout, 10);
+            self.config_checks += 1;
+            if self.config_rejected {
+                return Ok(Output {
+                    code: 1,
+                    stdout: "conversation unavailable\n".into(),
+                    ..Default::default()
+                });
+            }
+            let config: Value =
+                serde_json::from_slice(&fs::read(argument(args, "--config")).unwrap()).unwrap();
+            return Ok(Output {
+                stdout: json!({"domain": "discord-conversation-config-v1", "home": config["home"]}).to_string(),
+                ..Default::default()
+            });
+        }
         if args
             .first()
             .is_some_and(|arg| arg.ends_with("/scrub391.exe"))
@@ -748,6 +767,7 @@ fn log_and_post_format_prose_with_literal_decision_markers() {
     let mut fake = Fake::default();
     let examples = [
         "記入例は `<!-- cc-decision {\"todo_id\":42} -->` です。",
+        "記入例は `<!-- cc-decision\n{\"todo_id\":42} -->` です。",
         "> ```html\n> <!-- cc-decision {\"todo_id\":42} -->\n> ```",
     ];
     for example in examples {
@@ -782,51 +802,32 @@ fn invalid_runner_scope_leaves_the_first_valid_body_unreserved() {
     let home = f.root.path().join("runner home");
     let mut fake = Fake {
         format_result: Some(Ok("無効な設定で固定してはいけない本文です。".into())),
-        error: true,
+        config_rejected: true,
         ..Fake::default()
     };
 
-    for (project, since) in [
-        ("unrelated", "2026-10-13T01:00:00Z"),
-        ("cc-pc-tools-rs", "invalid"),
-        ("cc-pc-tools-rs", "2026-10-13 01:00:00Z"),
-        ("cc-pc-tools-rs", "2026-10-13T01:00:60Z"),
-        ("cc-pc-tools-rs", "2026-10-12T23:59:59.999999999Z"),
-        ("cc-pc-tools-rs", "2099-01-01T00:00:00Z"),
-    ] {
-        fs::write(
-            &cfg,
-            json!({"home": &home, "project": project, "since": since}).to_string(),
-        )
-        .unwrap();
-        assert!(
-            bridge::try_log(f.root.path(), &mut fake, "進捗", source, None, false, &[]).is_err()
-        );
-        assert!(bridge::try_post(f.root.path(), &mut fake, "600", &f.body, false, &[]).is_err());
-        assert!(bridge::try_ask(f.root.path(), &mut fake, &f.ask()).is_err());
-        assert!(fake.format_inputs.is_empty());
-        assert!(fake.calls.is_empty());
-        assert!(!f.root.path().join("conversation-bridge").exists());
-    }
+    let mut config = json!({"home": &home, "project": "cc-pc-tools-rs", "since": "2026-10-13T01:00:00Z", "notify_config": 123});
+    fs::write(&cfg, config.to_string()).unwrap();
+    assert!(
+        bridge::try_log(f.root.path(), &mut fake, "進捗", source, None, false, &[]).is_err()
+    );
+    assert!(bridge::try_post(f.root.path(), &mut fake, "600", &f.body, false, &[]).is_err());
+    assert!(bridge::try_ask(f.root.path(), &mut fake, &f.ask()).is_err());
+    assert_eq!(fake.config_checks, 3);
+    assert!(fake.format_inputs.is_empty());
+    assert!(fake.calls.is_empty());
+    assert!(!f.root.path().join("conversation-bridge").exists());
 
-    fake.error = false;
+    config["notify_config"] = json!("destination.json");
+    fs::write(&cfg, config.to_string()).unwrap();
+    fake.config_rejected = false;
     fake.format_result = Some(Ok(formatted.into()));
-    for since in [
-        "2026-10-13T09:00:00.000000001+09:00",
-        "2026-10-13T1:00:00,1Z",
-        "2026-10-14T02:00:00+24:60",
-    ] {
-        fs::write(
-            &cfg,
-            json!({"Home": &home, "Project": "cc-pc-tools-rs", "Since": since}).to_string(),
-        )
-        .unwrap();
-        bridge::try_log(f.root.path(), &mut fake, "進捗", source, None, false, &[]).unwrap();
-        bridge::try_post(f.root.path(), &mut fake, "600", &f.body, false, &[]).unwrap();
-        bridge::try_ask(f.root.path(), &mut fake, &f.ask()).unwrap();
-    }
+    bridge::try_log(f.root.path(), &mut fake, "進捗", source, None, false, &[]).unwrap();
+    bridge::try_post(f.root.path(), &mut fake, "600", &f.body, false, &[]).unwrap();
+    bridge::try_ask(f.root.path(), &mut fake, &f.ask()).unwrap();
+    assert_eq!(fake.config_checks, 6);
     assert_eq!(fake.format_inputs, [source; 3]);
-    assert_eq!(fake.bodies, [formatted.as_bytes(); 9]);
+    assert_eq!(fake.bodies, [formatted.as_bytes(); 3]);
     assert_eq!(fake.http_calls, 0);
 }
 

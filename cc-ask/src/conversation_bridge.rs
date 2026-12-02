@@ -4,8 +4,6 @@ use crate::{
     commands::AskArgs,
     core::{Effects, Result},
 };
-use chrono::{DateTime, NaiveDateTime, TimeDelta, TimeZone, Utc};
-use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -13,10 +11,10 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::LazyLock,
 };
 
 const DOMAIN: &str = "discord-conversation-mode-v1";
+const RUNNER_CONFIG_DOMAIN: &str = "discord-conversation-config-v1";
 const RUNNER: &str = "D:/CC/Tools/discord-ask/unattended-runner.exe";
 const INPUT_LIMIT: u64 = 1 << 20;
 const IMAGE_LIMIT: u64 = 10 * 1024 * 1024;
@@ -428,67 +426,30 @@ struct RunnerStorage {
     _lease: crate::project::QuestionSourceLease,
 }
 
-// Match the Go Runner's time.Parse(time.RFC3339) inputs, including the
-// one-digit hour, comma fractions and extended numeric offsets it accepts.
-fn runner_since(value: &str) -> Option<DateTime<Utc>> {
-    static SINCE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"\A(?P<local>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{1,2}:[0-9]{2}:[0-5][0-9])",
-            r"(?:[.,](?P<fraction>[0-9]+))?(?:Z|(?P<sign>[+-])(?P<hours>[0-9]{2}):(?P<minutes>[0-9]{2}))\z",
-        ))
-        .expect("Runner timestamp pattern is valid")
-    });
-    let fields = SINCE.captures(value)?;
-    let local = &fields["local"];
-    let local = match fields.name("fraction") {
-        Some(fraction) => format!("{local}.{}", fraction.as_str()),
-        None => local.to_owned(),
-    };
-    let local = NaiveDateTime::parse_from_str(&local, "%Y-%m-%dT%H:%M:%S%.f")
-        .ok()?
-        .and_utc();
-    let Some(sign) = fields.name("sign") else {
-        return Some(local);
-    };
-    let hours = fields["hours"].parse::<i64>().ok()?;
-    let minutes = fields["minutes"].parse::<i64>().ok()?;
-    if hours > 24 || minutes > 60 {
-        return None;
-    }
-    let offset = (60 * hours + minutes) * if sign.as_str() == "-" { -1 } else { 1 };
-    Some(local - TimeDelta::minutes(offset))
+#[derive(Deserialize)]
+struct CheckedRunnerConfig {
+    domain: String,
+    home: PathBuf,
 }
 
-fn runner_storage(ask_home: &Path) -> Result<RunnerStorage> {
+fn runner_storage(ask_home: &Path, effects: &mut dyn Effects) -> Result<RunnerStorage> {
     let config = ask_home.join("unattended/config.json");
-    // Keep the same Windows config in place until the Runner reads it.
+    // Keep the same Windows config in place across preflight and delivery.
     let lease = crate::project::pin_plain_source(&config).map_err(|_| INVALID_RUNNER)?;
-    let properties: serde_json::Map<String, Value> =
-        serde_json::from_slice(&read_bounded(&config, INPUT_LIMIT)?).map_err(|_| INVALID_RUNNER)?;
-    let field = |key: &str| {
-        let mut values = properties
-            .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case(key));
-        let value = values.next().and_then(|(_, value)| value.as_str());
-        if values.next().is_some() {
-            return Err(INVALID_RUNNER);
-        }
-        value.ok_or(INVALID_RUNNER)
-    };
-    let home = PathBuf::from(field("home")?);
-    let since = runner_since(field("since")?).ok_or(INVALID_RUNNER)?;
-    // Same scope and cutoff as unattended-runner/loadConversationRunner.
-    let cutoff = Utc.with_ymd_and_hms(2026, 10, 13, 0, 0, 0).unwrap();
-    if !home.is_absolute()
-        || field("project")? != "cc-pc-tools-rs"
-        || since < cutoff
-        || since > Utc::now()
-    {
+    let output = effects
+        .run(&runner_args(&config, "check-config")?, 10)
+        .map_err(|_| INVALID_RUNNER)?;
+    if output.code != 0 || output.stdout.len() as u64 > INPUT_LIMIT {
+        return Err(INVALID_RUNNER.into());
+    }
+    let checked: CheckedRunnerConfig =
+        serde_json::from_str(&output.stdout).map_err(|_| INVALID_RUNNER)?;
+    if checked.domain != RUNNER_CONFIG_DOMAIN || !checked.home.is_absolute() {
         return Err(INVALID_RUNNER.into());
     }
     Ok(RunnerStorage {
         config,
-        home,
+        home: checked.home,
         _lease: lease,
     })
 }
@@ -691,7 +652,7 @@ pub fn try_ask(home: &Path, effects: &mut dyn Effects, args: &AskArgs) -> Result
         return Err(INVALID_INPUT.into());
     }
     crate::recovery_messages::validate_followup_text(&decision_bytes)?;
-    let runner = runner_storage(home)?;
+    let runner = runner_storage(home, effects)?;
     let mut argv = runner_args(&runner.config, "ask")?;
     let root = home.join("conversation-bridge");
     private_directory(&root)?;
@@ -951,7 +912,7 @@ fn send_log(
     {
         return Err(INVALID_INPUT.into());
     }
-    let runner = runner_storage(home)?;
+    let runner = runner_storage(home, effects)?;
     let root = home.join("conversation-bridge");
     let check_only = clarification.is_some_and(|(_, check, _)| check);
     // Preflight reads caller files without creating any bridge snapshot. Its

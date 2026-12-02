@@ -1,4 +1,5 @@
 use crate::core::Result;
+use pulldown_cmark::{Event, Parser, Tag};
 use std::{
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
@@ -24,47 +25,30 @@ pub(crate) fn is_prose(body: &str) -> bool {
 }
 
 fn carries_original_text(text: &str) -> bool {
-    let mut open_fence = None;
-    for raw in text.lines() {
-        let line = raw.trim_start_matches(' ');
-        let possible_fence = (raw.len() - line.len() <= 3)
-            .then(|| line.as_bytes().first().copied())
-            .flatten()
-            .filter(|byte| matches!(*byte, b'`' | b'~'))
-            .and_then(|delimiter| {
-                let count = line.bytes().take_while(|byte| *byte == delimiter).count();
-                (count >= 3).then_some((delimiter, count, &line[count..]))
-            });
-        if let Some((opening, minimum)) = open_fence {
-            if let Some((closing, count, tail)) = possible_fence {
-                if closing == opening && count >= minimum && tail.trim().is_empty() {
-                    open_fence = None;
-                }
-            }
-            continue;
-        }
-        if let Some((delimiter, count, info)) = possible_fence {
-            if delimiter == b'~' || !info.contains('`') {
-                open_fence = Some((delimiter, count));
-                continue;
-            }
-        }
-        // A quoted line (including a quoted fence) is literal content here.
-        // Match transport markers only outside inline code in unquoted text.
-        let markers = [
-            "<!-- cc-decision",
-            "<discord-owner-answer",
-            "<discord-original-question",
-        ];
-        let has_marker = |line: &str| markers.iter().any(|marker| line.contains(marker));
-        if !line.starts_with('>') && has_marker(line) {
-            let prose = crate::core::without_inline_code(line);
-            if has_marker(&prose) {
+    let markers = [
+        "<!-- cc-decision",
+        "<discord-owner-answer",
+        "<discord-original-question",
+    ];
+    let has_marker = |source: &str| markers.iter().any(|marker| source.contains(marker));
+    if !has_marker(text) {
+        return false;
+    }
+
+    // Scan the original bytes between the parser's code and quote ranges.
+    let mut end = 0;
+    for (event, range) in Parser::new(text).into_offset_iter() {
+        if matches!(
+            event,
+            Event::Code(_) | Event::Start(Tag::CodeBlock(_) | Tag::BlockQuote(_))
+        ) {
+            if range.start > end && has_marker(&text[end..range.start]) {
                 return true;
             }
+            end = end.max(range.end);
         }
     }
-    false
+    has_marker(&text[end..])
 }
 
 pub(crate) fn validate(source: &str, output: &str) -> Result<()> {

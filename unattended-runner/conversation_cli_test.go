@@ -478,6 +478,43 @@ func TestConversationCLILoadInitializesOnlyMissingStateInMemory(t *testing.T) {
 	}
 }
 
+func TestConversationCheckConfigUsesSendConfigWithoutInitializingStorage(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "not initialized")
+	config := filepath.Join(root, "config.json")
+	destination := filepath.Join(root, "destination.json")
+	conversationWriteJSON(t, destination, Destination{Guild: "100", Forum: "200", Owner: "300", Bot: "400"})
+	args := []string{"--config", config, "check-config"}
+	for _, tc := range []struct {
+		notify  any
+		project string
+		since   string
+		valid   bool
+	}{
+		{123, "cc-pc-tools-rs", "2026-10-13T01:00:00Z", false},
+		{filepath.Join(root, "missing.json"), "cc-pc-tools-rs", "2026-10-13T01:00:00Z", false},
+		{destination, "different-project", "2026-10-13T01:00:00Z", false},
+		{destination, "cc-pc-tools-rs", "invalid", false},
+		{destination, "cc-pc-tools-rs", "2026-10-13T01:00:00Z", true},
+	} {
+		conversationWriteJSON(t, config, map[string]any{"Home": home, "Project": tc.project, "Since": tc.since, "Notify_Config": tc.notify})
+		before := conversationFixtureSnapshot(t, root)
+		var out bytes.Buffer
+		code := conversationCLI(args, &out)
+		if tc.valid {
+			var receipt map[string]string
+			if code != 0 || json.Unmarshal(out.Bytes(), &receipt) != nil || !reflect.DeepEqual(receipt, map[string]string{"domain": conversationConfigDomain, "home": home}) {
+				t.Fatal("check-config did not return the Runner's resolved home")
+			}
+		} else if code != 1 || out.String() != "conversation unavailable\n" {
+			t.Fatal("check-config accepted invalid input or exposed a private error")
+		}
+		if _, err := os.Stat(home); !os.IsNotExist(err) || !reflect.DeepEqual(before, conversationFixtureSnapshot(t, root)) {
+			t.Fatal("check-config initialized storage or changed a fixture file")
+		}
+	}
+}
+
 func TestConversationCLINonStatusUsesExistingLockAndStatusDoesNotExposeBody(t *testing.T) {
 	f := conversationConfigFixture(t)
 	f.state.Requests["500"] = &Request{Text: "private-question-body fixture-token"}

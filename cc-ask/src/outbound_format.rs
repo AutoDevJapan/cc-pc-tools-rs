@@ -19,10 +19,44 @@ pub(crate) fn is_prose(body: &str) -> bool {
         || text.starts_with("#!")
         || text.starts_with("$ ")
         || text.starts_with("PS>")
-        || text.contains("<!-- cc-decision")
-        || text.contains("<discord-owner-answer")
-        || text.contains("<discord-original-question")
+        || carries_original_text(body.trim_start_matches('\u{feff}'))
         || crate::recovery_messages::log_requires_owner_action(body) != Ok(false))
+}
+
+fn carries_original_text(text: &str) -> bool {
+    let mut open_fence = None;
+    for raw in text.lines() {
+        let line = raw.trim_start_matches(' ');
+        let possible_fence = (raw.len() - line.len() <= 3)
+            .then(|| line.as_bytes().first().copied())
+            .flatten()
+            .filter(|byte| matches!(*byte, b'`' | b'~'))
+            .and_then(|delimiter| {
+                let count = line.bytes().take_while(|byte| *byte == delimiter).count();
+                (count >= 3).then_some((delimiter, count, &line[count..]))
+            });
+        if let Some((opening, minimum)) = open_fence {
+            if let Some((closing, count, tail)) = possible_fence {
+                if closing == opening && count >= minimum && tail.trim().is_empty() {
+                    open_fence = None;
+                }
+            }
+            continue;
+        }
+        if let Some((delimiter, count, info)) = possible_fence {
+            if delimiter == b'~' || !info.contains('`') {
+                open_fence = Some((delimiter, count));
+                continue;
+            }
+        }
+        if ["<!-- cc-decision", "<discord-owner-answer", "<discord-original-question"]
+            .iter()
+            .any(|marker| line.contains(marker))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn validate(source: &str, output: &str) -> Result<()> {

@@ -642,6 +642,7 @@ pub fn try_ask(home: &Path, effects: &mut dyn Effects, args: &AskArgs) -> Result
         .filter(|id| *id != 0)
         .ok_or(DECISION_REQUIRED)?;
     let origin = origin(args, &decision)?;
+    let delegated = actor.is_some_and(|(item, _)| item != todo);
     crate::decision_identity::validate_syntax(&decision)?;
     let decision_bytes = canonical(&decision).to_string();
     if decision_bytes.len() as u64 > crate::outbound_format::BODY_LIMIT {
@@ -674,8 +675,8 @@ pub fn try_ask(home: &Path, effects: &mut dyn Effects, args: &AskArgs) -> Result
     }
     let original_request = format!("normal-ask-{}", sha(identity.to_string().as_bytes()));
     // Attachment qualification binds the original body and decision digests.
-    // An actor retry can reuse a text body's existing choice but never
-    // rewrites a body for which it is the first caller.
+    // A delegated retry can reuse an existing choice. For a first ask,
+    // only the original ToDo's worker can pin the bridge's formatted body.
     let text = if snapshots.is_empty() && crate::outbound_format::is_prose(&text) {
         let original_directory = root.join(&original_request);
         let runner_body = runner
@@ -683,7 +684,7 @@ pub fn try_ask(home: &Path, effects: &mut dyn Effects, args: &AskArgs) -> Result
             .join("conversations")
             .join(&original_request)
             .join("question.txt");
-        if actor.is_some() {
+        if delegated {
             // The Runner validates live actor ownership. A tentative caller
             // can reuse an existing choice but cannot make that choice here.
             let saved = if saved_original(&runner_body, &text)? {
@@ -717,7 +718,7 @@ pub fn try_ask(home: &Path, effects: &mut dyn Effects, args: &AskArgs) -> Result
     let retained_directory = root.join(&request);
     // When there is no attachment or previous snapshot to keep, pass an
     // isolated copy to Go. Only Go saves inputs after checking the actor.
-    let tentative = if actor.is_some()
+    let tentative = if delegated
         && snapshots.is_empty()
         && !saved_original(&retained_directory.join("body.txt"), &text)?
     {

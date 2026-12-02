@@ -721,7 +721,12 @@ fn topic_log_retries_a_preexisting_unformatted_body() {
 fn reports_with_a_link_or_acknowledgement_prefix_still_format() {
     let f = Fixture::new();
     let mut fake = Fake::default();
-    for prefix in ["<https://example.invalid/2.4.1>", "受け取りました。"] {
+    for prefix in [
+        "<https://example.invalid/2.4.1>",
+        "受け取りました。",
+        "~~~html\n<!-- cc-decision {\"todo_id\":42} -->\n<discord-owner-answer>\n~~~",
+        "````txt\n```\n<!-- cc-decision {\"todo_id\":42} -->\n````",
+    ] {
         let source = format!("{prefix}\nこのアプリの2.4.1版を確認しました。");
         let formatted = format!("{prefix}\nこのアプリのバージョン2.4.1を確認しました。");
         fake.format_result = Some(Ok(formatted.clone()));
@@ -729,8 +734,11 @@ fn reports_with_a_link_or_acknowledgement_prefix_still_format() {
         bridge::try_post(f.root.path(), &mut fake, "600", &f.body, false, &[]).unwrap();
         assert_eq!(fake.format_inputs.last(), Some(&source));
         assert_eq!(fake.bodies.last().unwrap(), formatted.as_bytes());
+        bridge::try_log(f.root.path(), &mut fake, "進捗", &source, None, false, &[]).unwrap();
+        assert_eq!(fake.format_inputs.last(), Some(&source));
+        assert_eq!(fake.bodies.last().unwrap(), formatted.as_bytes());
     }
-    assert_eq!(fake.calls.len(), 2);
+    assert_eq!(fake.calls.len(), 8);
     assert_eq!(fake.http_calls, 0);
 }
 
@@ -823,10 +831,13 @@ fn post_and_ask_recover_the_first_formatted_body() {
         error: true,
         ..Fake::default()
     };
-    assert!(bridge::try_ask(f.root.path(), &mut fake, &f.ask()).is_err());
+    let mut own_ask = f.ask();
+    own_ask.scheduler_item = Some(2823);
+    own_ask.scheduler_job = Some("own-job".into());
+    assert!(bridge::try_ask(f.root.path(), &mut fake, &own_ask).is_err());
     fake.error = false;
     fake.format_result = Some(Err("updated formatter is unavailable".into()));
-    bridge::try_ask(f.root.path(), &mut fake, &f.ask()).unwrap();
+    bridge::try_ask(f.root.path(), &mut fake, &own_ask).unwrap();
     assert_eq!(fake.calls[0].0, fake.calls[1].0);
     assert_eq!(fake.format_inputs, [original]);
     assert_eq!(fake.bodies, [formatted.as_bytes(), formatted.as_bytes()]);
@@ -973,6 +984,10 @@ fn bom_owner_action_reports_keep_the_original_body() {
     assert_eq!(fake.bodies, [body.as_bytes(), body.as_bytes()]);
     assert!(fake.calls.iter().all(|(args, _)| args.iter().any(|arg| arg == "--notify")));
     bridge::try_ask(f.root.path(), &mut fake, &f.ask()).unwrap();
+    let mut own_ask = f.ask();
+    own_ask.scheduler_item = Some(2823);
+    own_ask.scheduler_job = Some("own-job".into());
+    bridge::try_ask(f.root.path(), &mut fake, &own_ask).unwrap();
     assert_eq!(fake.bodies.last().unwrap(), body.as_bytes());
     assert!(fake.format_inputs.is_empty());
 }

@@ -150,13 +150,15 @@ func conversationReceiverCLI(args []string, out io.Writer) int {
 			unlock()
 			return nil, nil, errors.New("receiver unavailable")
 		}
+		r.formatAgentResult = windowsAgentResultFormatter()
 		return r, unlock, nil
 	})
 }
 
 func conversationReceiverCLIWith(args []string, out io.Writer, load func() (*Runner, func(), error)) int {
-	if len(args) != 0 {
-		fmt.Fprintln(out, "usage: unattended-runner conversation-receiver-tick")
+	drainResults := len(args) == 1 && args[0] == "--drain-agent-results"
+	if len(args) != 0 && !drainResults {
+		fmt.Fprintln(out, "usage: unattended-runner conversation-receiver-tick [--drain-agent-results]")
 		return 2
 	}
 	r, unlock, err := load()
@@ -170,17 +172,33 @@ func conversationReceiverCLIWith(args []string, out io.Writer, load func() (*Run
 	}
 	defer unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), conversationReceiverBudget)
-	defer cancel()
 	h := r.conversationReceiverTick(ctx)
+	cancel()
 	report := receiverHealth(h)
-	if publish(filepath.Join(r.Config.Home, "conversation-receiver-health.json"), report) != nil {
+	receiverHealthErr := publish(filepath.Join(r.Config.Home, "conversation-receiver-health.json"), report)
+	resultFailed := false
+	if drainResults {
+		// Keep the receiver's full budget. Both phases use the same runner lock
+		// and together stay within the existing minute's processing budget.
+		resultCtx, stopResults := context.WithTimeout(context.Background(), periodicAgentResultBudget)
+		started := r.Now().UTC().Format(time.RFC3339Nano)
+		result := Health{Errors: []string{}}
+		r.agentResultPhase(resultCtx, &result)
+		if resultCtx.Err() != nil {
+			result.Errors = append(result.Errors, "agent_result_drain_deadline")
+		}
+		stopResults()
+		resultHealth := map[string]any{"started_at": started, "finished_at": r.Now().UTC().Format(time.RFC3339Nano), "errors": result.Errors}
+		resultFailed = publish(filepath.Join(r.Config.Home, "agent-result-drain-health.json"), resultHealth) != nil || len(result.Errors) != 0
+	}
+	if receiverHealthErr != nil {
 		fmt.Fprintln(out, "conversation receiver health unavailable")
 		return 1
 	}
 	if json.NewEncoder(out).Encode(report) != nil {
 		return 1
 	}
-	if len(h.Errors) != 0 {
+	if len(h.Errors) != 0 || resultFailed {
 		return 1
 	}
 	return 0

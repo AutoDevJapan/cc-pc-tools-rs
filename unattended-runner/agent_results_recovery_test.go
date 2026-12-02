@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -244,7 +245,16 @@ func TestAgentResultDrainKeepsObservedFailureAcrossJobGenerations(t *testing.T) 
 
 func TestAgentResultOrdinarySenderKeepsOnePostWhenResponseIsLost(t *testing.T) {
 	r, _ := fixture(t)
-	p, _ := r.recordAgentResult(resultEvent())
+	formatCalls := 0
+	r.formatAgentResult = func(_ context.Context, body string) (string, error) {
+		formatCalls++
+		return strings.Replace(body, "担当の結果を親へ返しました", "担当の結果を親へ報告しました", 1), nil
+	}
+	event := resultEvent()
+	p, err := r.recordAgentResult(event)
+	if err != nil || !strings.Contains(p.Body, "担当の結果を親へ報告しました") {
+		t.Fatalf("record did not freeze its formatted prose: %v", err)
+	}
 	posts := map[string]string{}
 	first := true
 	attempts := 0
@@ -253,6 +263,10 @@ func TestAgentResultOrdinarySenderKeepsOnePostWhenResponseIsLost(t *testing.T) {
 		key := argValue(args, "--request-id")
 		if key == "" || argValue(args, "--thread") != p.Event.Thread {
 			t.Fatal("normal stable delivery ID or silent source route lost")
+		}
+		body, readErr := os.ReadFile(argValue(args, "--body-file"))
+		if len(args) == 0 || args[0] != "recovery-log" || readErr != nil || string(body) != p.Body {
+			t.Fatal("ordinary sender did not receive the frozen body", readErr)
 		}
 		posts[key] = "721"
 		if first {
@@ -269,15 +283,42 @@ func TestAgentResultOrdinarySenderKeepsOnePostWhenResponseIsLost(t *testing.T) {
 	})
 	now := r.Now()
 	r.Now = func() time.Time { return now }
-	r.agentResultPhase(context.Background(), &Health{})
-	if r.mustAgentResult(t, p.ID).Verified != "" {
-		t.Fatal("reservation treated as delivery")
+	var out strings.Builder
+	load := func() (*Runner, func(), error) { return r, func() {}, nil }
+	if code := conversationReceiverCLIWith(nil, &out, load); code != 0 || attempts != 0 {
+		t.Fatalf("receive-only tick attempted delivery: %d %s", code, &out)
+	}
+	resultHealth := filepath.Join(r.Config.Home, "agent-result-drain-health.json")
+	if _, err := os.Stat(resultHealth); !os.IsNotExist(err) {
+		t.Fatalf("receive-only tick wrote result health: %v", err)
+	}
+	args := []string{"--drain-agent-results"}
+	out.Reset()
+	if code := conversationReceiverCLIWith(args, &out, load); code != 1 || attempts != 1 {
+		t.Fatalf("lost delivery response was not reported: %d %s", code, &out)
+	}
+	if saved := r.mustAgentResult(t, p.ID); saved.Verified != "" || saved.NextAttempt == "" {
+		t.Fatal("failed delivery was lost or incorrectly verified")
+	}
+	var report struct{ Errors []string }
+	if err := readJSON(resultHealth, maxState, &report); err != nil || len(report.Errors) != 1 || report.Errors[0] != "agent_result_delivery_deferred" {
+		t.Fatalf("failure missing from result health: %+v %v", report, err)
 	}
 	now = now.Add(time.Hour)
 	restarted := *r
-	restarted.agentResultPhase(context.Background(), &Health{})
-	if len(posts) != 1 || attempts != 2 || restarted.mustAgentResult(t, p.ID).Message != "721" {
-		t.Fatal("lost response did not use ordinary idempotent sender")
+	reload := func() (*Runner, func(), error) { return &restarted, func() {}, nil }
+	out.Reset()
+	if code := conversationReceiverCLIWith(args, &out, reload); code != 0 || len(posts) != 1 || attempts != 2 || formatCalls != 1 {
+		t.Fatalf("retry did not reuse the durable report: %d %s", code, &out)
+	}
+	var archived AgentResultRecord
+	archive := filepath.Join(r.Config.Home, "agent-results", "verified", p.ID+".json")
+	if err := readJSON(archive, maxState, &archived); err != nil || archived.Message != "721" || archived.Body != p.Body || archived.Event != event {
+		t.Fatalf("delivery did not retain the original receipt and body: %v", err)
+	}
+	out.Reset()
+	if code := conversationReceiverCLIWith(args, &out, reload); code != 0 || attempts != 2 {
+		t.Fatalf("verified history was sent again: %d %s", code, &out)
 	}
 }
 

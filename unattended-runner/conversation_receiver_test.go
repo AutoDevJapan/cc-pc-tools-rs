@@ -14,7 +14,7 @@ import (
 )
 
 func TestConversationReceiverRejectsArgumentsBeforeLoading(t *testing.T) {
-	for _, args := range [][]string{{"--config", "elsewhere"}, {"--notify"}, {"--once"}, {"ask"}} {
+	for _, args := range [][]string{{"--config", "elsewhere"}, {"--notify"}, {"--once"}, {"ask"}, {"--drain-agent-results", "--notify"}} {
 		loaded := false
 		var out strings.Builder
 		code := conversationReceiverCLIWith(args, &out, func() (*Runner, func(), error) {

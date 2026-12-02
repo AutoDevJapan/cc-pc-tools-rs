@@ -16,7 +16,7 @@ const agentResultFormatterPath = "D:/CC/Tools/godd-unslop/godd-unslop.exe"
 var errAgentResultFormat = errors.New("agent result formatting deferred")
 
 func runAgentResultFormatter(ctx context.Context, text string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, agentResultFormatBudget)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, agentResultFormatterPath, "format", "-")
 	hide(cmd)

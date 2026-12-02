@@ -38,6 +38,15 @@ func TestConversationReceiverHelpDoesNotLoadState(t *testing.T) {
 	}
 }
 
+func TestConversationReceiverResultTickReservesTimeBeforeNextMinute(t *testing.T) {
+	observationBudget := periodicAgentResultBudget - agentResultMinimumSendBudget - agentResultObservationSlack
+	if conversationReceiverResultTickBudget >= conversationPollInterval ||
+		conversationReceiverResultTickBudget-periodicAgentResultBudget <= conversationPollStageBudget ||
+		observationBudget <= agentWatchReadBudget {
+		t.Fatal("the periodic receiver must leave time for a source check, delivery, and the next scheduled tick")
+	}
+}
+
 func TestConversationReceiverDeliveryFailurePinsIDsAndRedactsRawDiagnostic(t *testing.T) {
 	f := conversationTest(t, true)
 	q := f.ask(t)

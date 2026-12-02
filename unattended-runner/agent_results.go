@@ -22,9 +22,11 @@ const agentResultItemLimit = 32
 const agentWatchReadBudget = 2 * time.Second
 const agentResultMinimumSendBudget = 5 * time.Second
 const agentResultObservationSlack = 250 * time.Millisecond
+const agentResultFormatBudget = 5 * time.Second
 
 var errAgentOwnerQuestionScope = errors.New("owner_question_scope_invalid")
 var errAgentOwnerNotificationMissing = errors.New("owner_action_notification_missing")
+var errAgentResultConflict = errors.New("agent result retry differs")
 
 // Public, non-secret text from the parent's existing owner question.
 // This result post points back to that question; it does not create another ask.
@@ -250,8 +252,11 @@ func (r *Runner) existingAgentResult(e AgentResultEvent, id string) (AgentResult
 	if err != nil {
 		return AgentResultRecord{}, errors.New("agent result receipt unavailable")
 	}
-	if old.Domain != agentResultDomain || old.ID != id || old.Event != e || old.ParentReceived == "" {
-		return AgentResultRecord{}, errors.New("agent result retry differs")
+	if old.Domain != agentResultDomain || old.ID != id || old.ParentReceived == "" {
+		return AgentResultRecord{}, errors.New("agent result receipt unavailable")
+	}
+	if old.Event != e {
+		return AgentResultRecord{}, errAgentResultConflict
 	}
 	return old, nil
 }
@@ -488,7 +493,7 @@ func (r *Runner) agentResultPhase(ctx context.Context, h *Health) {
 	// Source checks can consume the entire tick when several jobs respond
 	// slowly. Leave time for delivery of already received results and for
 	// releasing the inbox lock or persisting the observation after expiry.
-	observeBudget := min(time.Until(deadline)-agentResultMinimumSendBudget-agentResultObservationSlack, agentWatchReadBudget+time.Second)
+	observeBudget := time.Until(deadline) - agentResultMinimumSendBudget - agentResultObservationSlack
 	observe, stopObserving := context.WithTimeout(work, observeBudget)
 	r.observeAgentResults(observe, h)
 	stopObserving()
@@ -809,16 +814,19 @@ func (r *Runner) observeAgentWatch(ctx context.Context, h *Health, id, path stri
 		r.completeAgentWatchTerminal(ctx, h, id, path, w)
 		return true
 	}
-	if badItems {
-		r.recordAgentItemDiagnostic(ctx, h, w.Event)
-	}
 	for _, item := range items {
 		if ctx.Err() != nil {
 			return false
 		}
-		if itemErr := r.recordAgentWatchItem(ctx, w, item); itemErr != nil {
+		itemErr := r.recordAgentWatchItem(ctx, w, item)
+		if errors.Is(itemErr, errAgentResultConflict) {
+			badItems = true
+		} else if itemErr != nil {
 			h.Errors = append(h.Errors, "agent_item_return_deferred")
 		}
+	}
+	if badItems {
+		r.recordAgentItemDiagnostic(ctx, h, w.Event)
 	}
 	expired := !w.WaitReported && !r.Now().Before(deadline) && (state == "" || state == "unverified" || state == "dependency_wait" || state == "capacity_wait")
 	if expired {
@@ -916,7 +924,10 @@ func (r *Runner) completeAgentWatchTerminal(ctx context.Context, h *Health, id, 
 			remaining = append(remaining, item)
 			continue
 		}
-		if err := r.recordAgentWatchItem(ctx, w, item); err != nil {
+		err := r.recordAgentWatchItem(ctx, w, item)
+		if errors.Is(err, errAgentResultConflict) {
+			pending.InvalidItems = true
+		} else if err != nil {
 			remaining = append(remaining, item)
 			h.Errors = append(h.Errors, "agent_item_return_deferred")
 		}

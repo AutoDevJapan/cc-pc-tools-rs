@@ -95,6 +95,40 @@ func TestAgentResultShortDeadlineDoesNotConsumeRetry(t *testing.T) {
 	}
 }
 
+func TestAgentResultStandaloneDrainAllowsFullFormatterBudget(t *testing.T) {
+	r, _ := fixture(t)
+	r.JobsPath = t.TempDir()
+	r.AgentResultGuard = func(context.Context, string) bool { return true }
+	e := resultEvent()
+	e.Source, e.Child = "codex_jobs", "worker-slow-format"
+	path := filepath.Join(r.JobsPath, e.Child, "job.json")
+	if err := publish(path, map[string]string{"id": e.Child, "status": "running"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.watchAgentResult(e); err != nil {
+		t.Fatal(err)
+	}
+	if err := publish(path, map[string]string{"id": e.Child, "status": "failed"}); err != nil {
+		t.Fatal(err)
+	}
+	r.formatAgentResult = func(ctx context.Context, text string) (string, error) {
+		deadline, ok := ctx.Deadline()
+		if !ok || time.Until(deadline) < agentResultFormatBudget {
+			return "", errors.New("standalone drain left too little time to format the terminal result")
+		}
+		return text, nil
+	}
+	r.Run = func(context.Context, string, ...string) (string, error) {
+		return "", errors.New("fixture deferred the delivery")
+	}
+	r.agentResultPhase(context.Background(), &Health{})
+	var closed agentResultWatch
+	archive := filepath.Join(r.Config.Home, "agent-results", "closed-watches", agentWatchID(e)+".json")
+	if err := readJSON(archive, maxState, &closed); err != nil || !closed.Closed {
+		t.Fatalf("standalone drain did not finalize the terminal receipt: %v", err)
+	}
+}
+
 func TestAgentResultPhaseRetriesWatchDeferredByObservationDeadline(t *testing.T) {
 	r, _ := fixture(t)
 	r.JobsPath = t.TempDir()
@@ -416,6 +450,54 @@ func TestAgentResultDrainKeepsTerminalItemsWhenReceiptPublicationFails(t *testin
 	path := filepath.Join(r.Config.Home, "agent-results", "closed-watches", agentWatchID(e)+".json")
 	if err := readJSON(path, maxState, &archived); err != nil || !archived.Closed || archived.PendingTerminal != nil {
 		t.Fatalf("watch was not archived after both records were stored: %v", err)
+	}
+}
+
+func TestAgentResultChangedTerminalItemPreservesReceiptAndClosesWatch(t *testing.T) {
+	r, _ := fixture(t)
+	r.JobsPath = t.TempDir()
+	r.AgentResultGuard = func(context.Context, string) bool { return true }
+	e := resultEvent()
+	e.Source, e.Child = "codex_jobs", "worker-changing-item"
+	path := filepath.Join(r.JobsPath, e.Child, "job.json")
+	if err := publish(path, map[string]string{"id": e.Child, "status": "running"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.watchAgentResult(e); err != nil {
+		t.Fatal(err)
+	}
+	item := AgentDeferredItem{ID: "one-output", Kind: "build_output", Transition: "first-hold", Reason: "cleanup_busy", Scope: "complete", Bytes: 100, Next: "review_result"}
+	if err := publish(path, map[string]any{"id": e.Child, "status": "running", "item_deferred": []AgentDeferredItem{item}}); err != nil {
+		t.Fatal(err)
+	}
+	r.observeAgentResults(context.Background(), &Health{})
+	originalEvent := agentDeferredEvent(e, item)
+	original := r.mustAgentResult(t, agentResultID(originalEvent))
+	item.Bytes = 200
+	if err := publish(path, map[string]any{"id": e.Child, "status": "failed", "item_deferred": []AgentDeferredItem{item}}); err != nil {
+		t.Fatal(err)
+	}
+	signature, _, _, _, _, err := r.agentWatchSnapshot(context.Background(), e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.observeAgentResults(context.Background(), &Health{})
+	if got := r.mustAgentResult(t, original.ID); got != original {
+		t.Fatal("conflicting item rewrote the original receipt")
+	}
+	notice := e
+	notice.Transition = "invalid-item-progress"
+	if diagnostic := r.mustAgentResult(t, agentResultID(notice)); diagnostic.Event.Reason != "item_progress_invalid" {
+		t.Fatal("conflicting item did not create the existing diagnostic")
+	}
+	terminal := (agentResultWatch{Event: e, Generation: 1}).observedResult(signature, "failed", "execution_failed")
+	if got := r.mustAgentResult(t, agentResultID(terminal)); got.Event != terminal {
+		t.Fatal("conflicting item changed the terminal receipt")
+	}
+	var closed agentResultWatch
+	archive := filepath.Join(r.Config.Home, "agent-results", "closed-watches", agentWatchID(e)+".json")
+	if err := readJSON(archive, maxState, &closed); err != nil || !closed.Closed {
+		t.Fatalf("conflicting item prevented watch closure: %v", err)
 	}
 }
 

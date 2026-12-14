@@ -66,3 +66,19 @@ go vet ./...
 
 架空データで、同時更新、期限切れ、結果不明時の再送、認証、CSRF、検索、移行中の破損検出、原本の未知項目の保持を確認します。
 PCへの有効化と本番データの転送は通常のテストでは行いません。
+
+## Windows容量テストの成果物
+
+Windowsジョブは、テストに使った `todo.exe` と `todo-cloud-bridge.exe`、確定済みの `windows-capacity-manifest.json` を照合します。
+`main` へのpushでは、その照合が成功した場合だけ3件をアップロードし、1日保持します。
+
+ログの `shared_todo_windows_artifact_verified=` は、保存したZIPとmanifestを読み返した記録です。
+引き渡すときは、記録にある成果物IDから既存の `gh` でZIPを取得し、run ID、attempt、成果物IDとそのZIPのパスを指定します。
+以下は `shared-todo-cloud` ディレクトリでの実行例です。
+
+```text
+gh api --method GET repos/AutoDevJapan/cc-pc-tools-rs/actions/artifacts/ARTIFACT_ID/zip > ZIP_PATH
+go run ./internal/capacityartifacts handoff RUN_ID ATTEMPT ARTIFACT_ID ZIP_PATH
+```
+
+同じrun・attemptのWindowsジョブと読み返しステップが成功し、成果物IDとZIP・manifestのSHA-256が記録と一致した場合だけ、`shared_todo_windows_artifact=` を出力します。

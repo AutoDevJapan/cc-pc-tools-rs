@@ -21,6 +21,7 @@ const (
 	manifestName = "windows-capacity-manifest.json"
 	testLogName  = "capacity-test.jsonl"
 	repository   = "AutoDevJapan/cc-pc-tools-rs"
+	repositoryID = "1406818713"
 	workflowPath = repository + "/.github/workflows/shared-todo-cloud.yml@"
 )
 
@@ -57,23 +58,32 @@ type fileDigest struct {
 }
 
 func main() {
-	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: capacityartifacts check-source|capture|finalize|verify")
+	if len(os.Args) < 2 || (len(os.Args) != 2 && os.Args[1] != "handoff") {
+		fmt.Fprintln(os.Stderr, "usage: capacityartifacts check-source|capture|finalize|preflight|verify")
+		fmt.Fprintln(os.Stderr, "       capacityartifacts handoff RUN_ID ATTEMPT ARTIFACT_ID ZIP_PATH")
 		os.Exit(2)
 	}
 	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
 		fmt.Fprintln(os.Stderr, "capacityartifacts requires Windows amd64")
 		os.Exit(1)
 	}
-	if err := run(os.Args[1], os.Getenv, os.Stdout); err != nil {
+	var err error
+	if os.Args[1] == "handoff" {
+		err = handoff(os.Args[2:], getActionsEvidence, os.Stdout)
+	} else {
+		err = run(os.Args[1], os.Getenv, os.Stdout)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "capacityartifacts:", err)
 		os.Exit(1)
 	}
 }
 
 func run(phase string, env func(string) string, out io.Writer) error {
-	if phase != "check-source" && phase != "capture" && phase != "finalize" && phase != "verify" {
-		return errors.New("expected check-source, capture, finalize or verify")
+	switch phase {
+	case "check-source", "capture", "finalize", "preflight", "verify":
+	default:
+		return errors.New("expected check-source, capture, finalize, preflight or verify")
 	}
 	workspace, temp := env("GITHUB_WORKSPACE"), env("RUNNER_TEMP")
 	if !filepath.IsAbs(workspace) || !filepath.IsAbs(temp) {
@@ -117,6 +127,16 @@ func run(phase string, env func(string) string, out io.Writer) error {
 	if inputSHA != env("CAPACITY_INPUT_SHA256") {
 		return errors.New("source, CI run or fixture executables differ from the pre-test capture")
 	}
+	if phase == "preflight" {
+		digest, err := digestFile(root, manifestName)
+		if err != nil {
+			return fmt.Errorf("read manifest before upload: %w", err)
+		}
+		if digest.SHA256 != env("CAPACITY_MANIFEST_SHA256") {
+			return errors.New("manifest differs from the finalized SHA-256")
+		}
+		return nil
+	}
 	m.InputsSHA256 = inputSHA
 	m.TestLogSHA256, err = passedFixtureDigest(root)
 	if err != nil {
@@ -142,7 +162,7 @@ func checkoutManifest(workspace string, env func(string) string) (manifest, erro
 		Platform: runtime.GOOS + "/" + runtime.GOARCH,
 	}
 	ref, ok := strings.CutPrefix(m.WorkflowRef, workflowPath)
-	if m.Repository != repository || m.RepositoryID != "1406818713" || !ok || ref == "" ||
+	if m.Repository != repository || m.RepositoryID != repositoryID || !ok || ref == "" ||
 		!gitSHA.MatchString(m.WorkflowSHA) || !positiveID.MatchString(m.RunID) ||
 		!positiveID.MatchString(m.RunAttempt) || m.Job != "shared-todo" {
 		return manifest{}, errors.New("invalid shared ToDo Actions run identity")
@@ -174,7 +194,7 @@ func digestFile(root *os.Root, path string) (fileDigest, error) {
 		return fileDigest{}, err
 	}
 	if !entry.Mode().IsRegular() || entry.Size() <= 0 {
-		return fileDigest{}, fmt.Errorf("invalid fixture executable %s", path)
+		return fileDigest{}, fmt.Errorf("invalid fixture file %s", path)
 	}
 	f, err := root.Open(path)
 	if err != nil {
@@ -186,7 +206,7 @@ func digestFile(root *os.Root, path string) (fileDigest, error) {
 		return fileDigest{}, err
 	}
 	if !os.SameFile(entry, stat) {
-		return fileDigest{}, fmt.Errorf("fixture executable replaced before reading %s", path)
+		return fileDigest{}, fmt.Errorf("fixture file replaced before reading %s", path)
 	}
 	digest := sha256.New()
 	size, err := io.Copy(digest, f)
@@ -198,7 +218,7 @@ func digestFile(root *os.Root, path string) (fileDigest, error) {
 		return fileDigest{}, err
 	}
 	if size != entry.Size() || size != after.Size() || !entry.ModTime().Equal(after.ModTime()) {
-		return fileDigest{}, fmt.Errorf("fixture executable changed while reading %s", path)
+		return fileDigest{}, fmt.Errorf("fixture file changed while reading %s", path)
 	}
 	return fileDigest{Name: filepath.Base(path), Bytes: size, SHA256: fmt.Sprintf("%x", digest.Sum(nil))}, nil
 }

@@ -17,14 +17,18 @@ const archiveName = "windows-capacity-artifact.zip"
 var sha256Hex = regexp.MustCompile("^[0-9a-f]{64}$")
 
 func verifyArchive(root *os.Root, archiveSHA, manifestSHA string) error {
-	if !sha256Hex.MatchString(archiveSHA) || !sha256Hex.MatchString(manifestSHA) {
-		return errors.New("missing archive or manifest SHA-256")
-	}
 	f, err := root.Open(archiveName)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	return verifyArchiveFile(f, archiveSHA, manifestSHA)
+}
+
+func verifyArchiveFile(f *os.File, archiveSHA, manifestSHA string) error {
+	if !sha256Hex.MatchString(archiveSHA) || !sha256Hex.MatchString(manifestSHA) {
+		return errors.New("missing archive or manifest SHA-256")
+	}
 	info, err := f.Stat()
 	if err != nil {
 		return err

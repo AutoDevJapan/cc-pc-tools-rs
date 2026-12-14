@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -176,6 +177,40 @@ func TestWindowsManifestBindsTestedPairToSource(t *testing.T) {
 	if err := run("finalize", lookup, &log); err == nil || log.Len() != 0 {
 		t.Fatal("overwrote or republished an existing manifest")
 	}
+
+	t.Run("before upload", func(t *testing.T) {
+		env["CAPACITY_MANIFEST_SHA256"] = fmt.Sprintf("%x", sha256.Sum256(raw))
+		if err := run("preflight", lookup, &log); err != nil || log.Len() != 0 {
+			t.Fatalf("preflight did not admit the tested files silently: %v", err)
+		}
+		for _, file := range []struct {
+			name, path, mismatch string
+		}{
+			{"CLI", cli, "differ from the pre-test capture"},
+			{"bridge", bridge, "differ from the pre-test capture"},
+			{"manifest", final, "manifest differs from the finalized SHA-256"},
+		} {
+			t.Run(file.name, func(t *testing.T) {
+				body, err := os.ReadFile(file.path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { writeTestFile(t, file.path, string(body)) })
+				if err := os.Remove(file.path); err != nil {
+					t.Fatal(err)
+				}
+				if err := run("preflight", lookup, &log); !errors.Is(err, os.ErrNotExist) || log.Len() != 0 {
+					t.Fatalf("missing %s was not rejected as missing: %v", file.name, err)
+				}
+				altered := append([]byte(nil), body...)
+				altered[0] ^= 1
+				writeTestFile(t, file.path, string(altered))
+				if err := run("preflight", lookup, &log); err == nil || !strings.Contains(err.Error(), file.mismatch) || log.Len() != 0 {
+					t.Fatalf("changed %s was not rejected as a digest mismatch: %v", file.name, err)
+				}
+			})
+		}
+	})
 
 	t.Run("stored archive readback", func(t *testing.T) {
 		tests := []struct {

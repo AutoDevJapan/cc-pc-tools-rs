@@ -112,9 +112,19 @@ jobs:
           if ($result.Count -ne 2 -or $result[0] -cnotmatch '^shared_todo_windows_manifest_sha256=([0-9a-f]{64})$') { throw 'Missing capacity manifest digest' }
           "digest=$($Matches[1])" >> $env:GITHUB_OUTPUT
           $result
+      - name: Check the three tested Windows capacity files before upload
+        id: capacity-preflight
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CAPACITY_INPUT_SHA256: ${{ steps.capacity-inputs.outputs.digest }}
+          CAPACITY_MANIFEST_SHA256: ${{ steps.capacity-manifest.outputs.digest }}
+        run: |
+          go run ./internal/capacityartifacts preflight
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Retain the tested Windows capacity files
         id: capacity-upload
-        if: runner.os == 'Windows' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: runner.os == 'Windows' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.capacity-preflight.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: shared-todo-capacity-windows-${{ env.CI_SOURCE_SHA }}-${{ github.run_attempt }}
@@ -163,7 +173,8 @@ jobs:
             archive_sha256 = $env:CAPACITY_ARCHIVE_SHA256
             manifest_sha256 = $env:CAPACITY_MANIFEST_SHA256
           }
-          Write-Output ('shared_todo_windows_artifact=' + ($receipt | ConvertTo-Json -Compress))
-          $receipt | ConvertTo-Json -Compress >> $env:GITHUB_STEP_SUMMARY
+          $verified = 'shared_todo_windows_artifact_verified=' + ($receipt | ConvertTo-Json -Compress)
+          Write-Output $verified
+          $verified >> $env:GITHUB_STEP_SUMMARY
       - if: runner.os != 'Windows'
         run: go build ./cmd/...

@@ -87,6 +87,7 @@ func TestWindowsArtifactHandoff(t *testing.T) {
 			}
 			const stamp = "2026-12-15T01:02:03.1234567Z "
 			log := stamp + "$verified = '" + readbackMarker + "' + ...\r\n" +
+				stamp + "\x1b[36;1mRun the Windows fixture\x1b[0m\r\n" +
 				stamp + readbackMarker + string(receiptJSON) + "\r\n"
 			if tt.changeLog != nil {
 				log = tt.changeLog(log)
@@ -172,5 +173,29 @@ func writeHandoffMember(t *testing.T, z *zip.Writer, name string, body []byte) {
 	}
 	if _, err := member.Write(body); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestActionsEvidenceArgsAllowRawWindowsJobLog(t *testing.T) {
+	for _, tt := range []struct {
+		endpoint string
+		rawLog   bool
+	}{
+		{"actions/jobs/456/logs", true},
+		{"actions/jobs/not-a-job/logs", false},
+		{"actions/runs/123/attempts/2/jobs?per_page=100", false},
+		{"actions/artifacts/789", false},
+	} {
+		t.Run(tt.endpoint, func(t *testing.T) {
+			args := actionsEvidenceArgs(tt.endpoint)
+			want := []string{"api", "--hostname", "github.com", "--method", "GET"}
+			if tt.rawLog {
+				want = append(want, "--allow-escape-sequences")
+			}
+			want = append(want, "repos/"+repository+"/"+tt.endpoint)
+			if !slices.Equal(args, want) {
+				t.Fatalf("GitHub CLI arguments for %q: got %q, want %q", tt.endpoint, args, want)
+			}
+		})
 	}
 }

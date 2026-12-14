@@ -74,11 +74,21 @@ Windowsジョブは、テストに使った `todo.exe` と `todo-cloud-bridge.ex
 
 ログの `shared_todo_windows_artifact_verified=` は、保存したZIPとmanifestを読み返した記録です。
 引き渡すときは、記録にある成果物IDから既存の `gh` でZIPを取得し、run ID、attempt、成果物IDとそのZIPのパスを指定します。
-以下は `shared-todo-cloud` ディレクトリでの実行例です。
+引き渡しには `gh api --help` に `--allow-escape-sequences` が表示されるGitHub CLIを使います。
+PowerShell 7.4以降で `shared-todo-cloud` ディレクトリに移動し、次のブロックを実行します。
+PowerShell 7.4以降では `>` がネイティブコマンドの標準出力をバイト列のまま保存します。Windows PowerShell 5.1の `>` はZIPをテキストとして扱い、SHA-256が変わります。[PowerShellのリダイレクト仕様](https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_redirection#example-7-redirecting-binary-data-from-a-native-command)
 
-```text
-gh api --method GET repos/AutoDevJapan/cc-pc-tools-rs/actions/artifacts/ARTIFACT_ID/zip > ZIP_PATH
-go run ./internal/capacityartifacts handoff RUN_ID ATTEMPT ARTIFACT_ID ZIP_PATH
+```powershell
+& {
+    if ($PSVersionTable.PSVersion -lt [version]'7.4') {
+        throw 'PowerShell 7.4以降で実行してください。'
+    }
+    gh.exe api --hostname github.com --method GET repos/AutoDevJapan/cc-pc-tools-rs/actions/artifacts/ARTIFACT_ID/zip > ZIP_PATH
+    if ($LASTEXITCODE -ne 0) {
+        throw '成果物のZIPを取得できませんでした。'
+    }
+    go run ./internal/capacityartifacts handoff RUN_ID ATTEMPT ARTIFACT_ID ZIP_PATH
+}
 ```
 
 同じrun・attemptのWindowsジョブと読み返しステップが成功し、成果物IDとZIP・manifestのSHA-256が記録と一致した場合だけ、`shared_todo_windows_artifact=` を出力します。

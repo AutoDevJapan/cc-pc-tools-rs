@@ -198,7 +198,7 @@ func matchRetainedArtifact(data []byte, verified verifiedArtifact) error {
 func getActionsEvidence(endpoint string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "gh", "api", "--hostname", "github.com", "--method", "GET", "repos/"+repository+"/"+endpoint)
+	cmd := exec.CommandContext(ctx, "gh", actionsEvidenceArgs(endpoint)...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -217,4 +217,15 @@ func getActionsEvidence(endpoint string) ([]byte, error) {
 		return nil, fmt.Errorf("read GitHub Actions evidence for %s: %w", endpoint, err)
 	}
 	return data, nil
+}
+
+func actionsEvidenceArgs(endpoint string) []string {
+	args := []string{"api", "--hostname", "github.com", "--method", "GET"}
+	if jobPath, ok := strings.CutPrefix(endpoint, "actions/jobs/"); ok {
+		if id, log := strings.CutSuffix(jobPath, "/logs"); log && positiveID.MatchString(id) {
+			// Preserve the job log bytes inside the verifier's bounded stdout pipe.
+			args = append(args, "--allow-escape-sequences")
+		}
+	}
+	return append(args, "repos/"+repository+"/"+endpoint)
 }

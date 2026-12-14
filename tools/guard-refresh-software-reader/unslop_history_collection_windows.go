@@ -34,8 +34,13 @@ func (observed *askStrictJobObservation) publish(result *askChildResult, history
 // A validated operation still needs the same held root and the complete
 // process count from main's strict Job collector.
 func askStrictJobResultComplete(result askChildResult, root askNativeProcess) bool {
+	return !result.TimedOut && result.Exit == 0 && askStrictJobResultCollected(result, root)
+}
+
+// Collection can be established even when the worker failed or was stopped.
+func askStrictJobResultCollected(result askChildResult, root askNativeProcess) bool {
 	return result.Started && result.Assigned && result.WaitVerified && result.Reaped &&
-		!result.TimedOut && result.Exit == 0 && result.CollectionTotalKnown &&
+		result.CollectionTotalKnown &&
 		result.CollectionTotal > 0 && result.CollectionObserved == result.CollectionTotal &&
 		result.CollectionSignalled == result.CollectionObserved &&
 		root.PID != 0 && root.Creation != 0 &&

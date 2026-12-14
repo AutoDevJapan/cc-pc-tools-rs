@@ -164,20 +164,25 @@ func (p *askProducerExchange) finalMatches(output []byte) bool {
 		final.Phase == "ack_received" && final.ACKReceived && final.Ready == p.seen
 }
 
+type askProducerWorkerResult struct {
+	unslopProducerCompletion
+	root askNativeProcess
+}
+
 // The fixed capture owner supplies the admitted worker arguments and retains
 // the inputs and artifact. Its hold callback must finish or honor cancellation.
 func askOwnedUnslopProducer(ctx context.Context, args []string, expected askProducerExpected,
-	hold func(context.Context, askNativeProcess, askProducerReady) bool) (unslopProducerCompletion, error) {
+	hold func(context.Context, askNativeProcess, askProducerReady) bool) (askProducerWorkerResult, error) {
 	if err := ctx.Err(); err != nil {
-		return unslopProducerCompletion{}, err
+		return askProducerWorkerResult{}, err
 	}
 	_, bounded := ctx.Deadline()
 	if !bounded || !expected.valid() || hold == nil {
-		return unslopProducerCompletion{}, errAskProducerExchange
+		return askProducerWorkerResult{}, errAskProducerExchange
 	}
 	self, err := os.Executable()
 	if err != nil {
-		return unslopProducerCompletion{}, errAskProducerExchange
+		return askProducerWorkerResult{}, errAskProducerExchange
 	}
 	exchangeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -186,7 +191,10 @@ func askOwnedUnslopProducer(ctx context.Context, args []string, expected askProd
 		hold: hold, ready: make(chan []byte, 1),
 	}
 	child := askRunOwnedChild(ctx, self, nil, exchange, args...)
-	completion := unslopProducerCompletion{Child: child}
+	completion := askProducerWorkerResult{
+		unslopProducerCompletion: unslopProducerCompletion{Child: child},
+		root:                     exchange.root,
+	}
 	if err := ctx.Err(); err != nil {
 		return completion, err
 	}

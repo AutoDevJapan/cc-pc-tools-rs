@@ -133,7 +133,7 @@ fn read_segment_raw(store: &Path, item: &Value, value: &Value) -> Result<Vec<Box
         return Err(fail("archive bytes differ"));
     }
     let document: StoredSegment = serde_json::from_slice(&bytes).map_err(fail)?;
-    if document.domain != DOMAIN || Value::from(document.todo_id) != item["id"] {
+    if document.domain != DOMAIN || item["id"].as_i64() != Some(document.todo_id) {
         return Err(fail("archive document identity differs"));
     }
     if document.entries.len() != count {

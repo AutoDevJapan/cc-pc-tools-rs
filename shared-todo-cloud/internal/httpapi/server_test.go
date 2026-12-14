@@ -396,18 +396,14 @@ func TestBrowserSaveAtCapacityArchivesInTheSameTransaction(t *testing.T) {
 		"wait_on": []int{2}, "jobs": []string{"fixture-worker"}, "owner_reply_id": "fixture-answer",
 		"note_history": []any{map[string]any{"note": note, "decimal": json.RawMessage("0.10000000000000001")}, "duplicate", "duplicate"},
 	}
-	_, err = ledger.Update(store.UpdateRequest{RequestID: "browser-capacity-seed", Upserts: []json.RawMessage{raw(row)}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	snap, err := ledger.Snapshot()
+	seed, err := ledger.Update(store.UpdateRequest{RequestID: "browser-capacity-seed", Upserts: []json.RawMessage{raw(row)}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	owner := authenticated(t, server)
 	edit := strings.Repeat("y", 16<<10)
 	form := url.Values{
-		"csrf": {server.csrf(owner.Value)}, "request_id": {"browser-capacity-edit"}, "revision": {fmt.Sprint(snap.Revision)},
+		"csrf": {server.csrf(owner.Value)}, "request_id": {"browser-capacity-edit"}, "revision": {fmt.Sprint(seed.Revision)},
 		"id": {"1"}, "title": {"after"}, "note": {edit}, "status": {"todo"},
 	}
 	response := perform(server, http.MethodPost, "/tasks", form.Encode(), "", owner, testOrigin)
@@ -418,7 +414,7 @@ func TestBrowserSaveAtCapacityArchivesInTheSameTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Revision != snap.Revision+1 {
+	if result.Revision != seed.Revision+1 {
 		t.Fatal("browser save wrote more than one revision")
 	}
 	fields := object(result.Item)
@@ -440,8 +436,8 @@ func TestBrowserSaveAtCapacityArchivesInTheSameTransaction(t *testing.T) {
 		t.Fatal("browser archive bytes or order markers differ")
 	}
 	replay := perform(server, http.MethodPost, "/tasks", form.Encode(), "", owner, testOrigin)
-	afterReplay, err := ledger.Snapshot()
-	if replay.Code != http.StatusSeeOther || err != nil || afterReplay.Revision != result.Revision {
+	afterReplay, _, err := ledger.Version()
+	if replay.Code != http.StatusSeeOther || err != nil || afterReplay != result.Revision {
 		t.Fatal("replaying the original operation wrote again")
 	}
 }
@@ -456,7 +452,12 @@ func TestBrowserCapacityRejectionRetainsDraftAndUnchangedLedger(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bulk := strings.Repeat("z", store.MaxDocumentBytes-4096)
+	// In the one-space PC document each indented "0," line costs depth+6
+	// bytes at this field. Leave room for the array edges and a small edit.
+	const depth = 96
+	const draftBytes = 64 << 10
+	entries := (store.MaxDocumentBytes - draftBytes/2) / (depth + 6)
+	bulk := json.RawMessage(strings.Repeat("[", depth) + strings.Repeat("0,", entries-1) + "0" + strings.Repeat("]", depth))
 	_, err = ledger.Update(store.UpdateRequest{
 		RequestID: "active-fields-seed",
 		Upserts: []json.RawMessage{
@@ -471,12 +472,14 @@ func TestBrowserCapacityRejectionRetainsDraftAndUnchangedLedger(t *testing.T) {
 		t.Fatal(err)
 	}
 	owner := authenticated(t, server)
+	draft := strings.Repeat("y", draftBytes)
 	form := url.Values{
 		"csrf": {server.csrf(owner.Value)}, "request_id": {"oversize-draft"}, "revision": {fmt.Sprint(before.Revision)},
-		"id": {"1"}, "title": {"retained draft"}, "note": {strings.Repeat("y", 8<<10)}, "status": {"todo"},
+		"id": {"1"}, "title": {"retained draft"}, "note": {draft}, "status": {"todo"},
 	}
 	response := perform(server, http.MethodPost, "/tasks", form.Encode(), "", owner, testOrigin)
-	if response.Code != http.StatusRequestEntityTooLarge || !strings.Contains(response.Body.String(), "retained draft") {
+	body := response.Body.String()
+	if response.Code != http.StatusRequestEntityTooLarge || !strings.Contains(body, "retained draft") || !strings.Contains(body, draft) {
 		t.Fatal("an unsavable draft did not retain the edit")
 	}
 	after, err := ledger.Snapshot()

@@ -63,43 +63,197 @@ func compactBrowserUpdate(tx *bolt.Tx, items []rawItem, deletes []int64, meta []
 		return nil, err
 	}
 	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].size > candidates[j].size })
+
+	var options []browserArchiveOption
 	for _, candidate := range candidates {
-		item, nextSize, err := archiveBrowserItem(tx, candidate.item, size)
+		archive, err := planBrowserArchive(candidate.item)
 		if err != nil {
 			return nil, err
 		}
-		if item == nil {
+		if archive == nil {
 			continue
 		}
-		if i, ok := planned[item.id]; ok {
-			items[i] = *item
-		} else {
-			items = append(items, *item)
+		next, err := archive.project(size)
+		if err != nil {
+			return nil, err
 		}
-		size = nextSize
+		if next.fits() {
+			return applyBrowserArchives(tx, items, planned, []browserArchive{*archive})
+		}
+		// Keep indices and size changes while searching, not every
+		// candidate's copied row or serialized asset.
+		options = append(options, browserArchiveOption{candidate.item, archive.archiveSizeChange})
+	}
+
+	selected, err := selectBrowserArchives(size, options)
+	if err != nil {
+		return nil, err
+	}
+	archives := make([]browserArchive, 0, len(selected))
+	for _, option := range selected {
+		archive, err := planBrowserArchive(option.original)
+		if err != nil {
+			return nil, err
+		}
+		if archive == nil || archive.archiveSizeChange != option.archiveSizeChange {
+			return nil, invalid("invalid_history_archive_size")
+		}
+		archives = append(archives, *archive)
+	}
+	return applyBrowserArchives(tx, items, planned, archives)
+}
+
+type archiveSizeChange struct {
+	before, after documentSize
+}
+
+type browserArchiveOption struct {
+	original rawItem
+	archiveSizeChange
+}
+
+type browserArchive struct {
+	item rawItem
+	archiveSizeChange
+	previous []json.RawMessage
+	asset    Asset
+}
+
+func (a archiveSizeChange) project(size documentSize) (documentSize, error) {
+	// Replacing an existing row keeps the item count and root separators.
+	remaining, err := subtractSize(size, a.before)
+	if err != nil {
+		return documentSize{}, err
+	}
+	return sumSize(remaining, a.after)
+}
+
+func selectBrowserArchives(size documentSize, archives []browserArchiveOption) ([]browserArchiveOption, error) {
+	if pair, err := fittingBrowserArchivePair(size, archives); err != nil || pair != nil {
+		return pair, err
+	}
+
+	// Keep the existing sequence of individually useful reductions for
+	// larger requests. Work against the projection until a complete plan fits.
+	var selected, deferred []browserArchiveOption
+	for _, archive := range archives {
+		next, err := archive.project(size)
+		if err != nil {
+			return nil, err
+		}
+		if !size.reducesOverflow(next) {
+			deferred = append(deferred, archive)
+			continue
+		}
+		selected = append(selected, archive)
+		size = next
 		if size.fits() {
-			return items, nil
+			return selected, nil
+		}
+	}
+
+	if len(selected) != 0 {
+		for _, archive := range deferred {
+			next, err := archive.project(size)
+			if err != nil {
+				return nil, err
+			}
+			if next.fits() {
+				return append(selected, archive), nil
+			}
+		}
+		pair, err := fittingBrowserArchivePair(size, deferred)
+		if err != nil {
+			return nil, err
+		}
+		if pair != nil {
+			return append(selected, pair...), nil
 		}
 	}
 	return nil, ErrDocumentTooLarge
 }
 
-func archiveBrowserItem(tx *bolt.Tx, item rawItem, size documentSize) (*rawItem, documentSize, error) {
+type archiveDelta struct {
+	index       int
+	raw, pretty int64
+}
+
+// Search every possible pair in O(n log n). As the first archive's raw
+// delta decreases, a growing prefix of the raw-ordered candidates can fit
+// alongside it. Keep the two best pretty deltas in that prefix so an
+// archive cannot pair with itself. Raw bounds compact, but use the same
+// full-size check as a single archive before accepting any pair.
+func fittingBrowserArchivePair(size documentSize, archives []browserArchiveOption) ([]browserArchiveOption, error) {
+	if len(archives) < 2 {
+		return nil, nil
+	}
+	deltas := make([]archiveDelta, len(archives))
+	for i, archive := range archives {
+		// Measured rows are bounded by the document/request byte limit and
+		// the JSON nesting limit, so a pair's signed delta fits in int64.
+		deltas[i] = archiveDelta{i, int64(archive.after.Raw) - int64(archive.before.Raw),
+			int64(archive.after.Pretty) - int64(archive.before.Pretty)}
+	}
+	sort.SliceStable(deltas, func(i, j int) bool { return deltas[i].raw < deltas[j].raw })
+
+	best, second, prefix := -1, -1, 0
+	for i := len(deltas) - 1; i >= 0; i-- {
+		first := deltas[i]
+		for prefix < len(deltas) && fitsWithDelta(size.Raw, first.raw+deltas[prefix].raw) {
+			switch {
+			case best < 0 || deltas[prefix].pretty < deltas[best].pretty:
+				best, second = prefix, best
+			case second < 0 || deltas[prefix].pretty < deltas[second].pretty:
+				second = prefix
+			}
+			prefix++
+		}
+		partner := best
+		if partner == i {
+			partner = second
+		}
+		if partner < 0 || !fitsWithDelta(size.Pretty, first.pretty+deltas[partner].pretty) {
+			continue
+		}
+		left, right := &archives[first.index], &archives[deltas[partner].index]
+		next, err := left.project(size)
+		if err != nil {
+			return nil, err
+		}
+		next, err = right.project(next)
+		if err != nil {
+			return nil, err
+		}
+		if next.fits() {
+			return []browserArchiveOption{*left, *right}, nil
+		}
+	}
+	return nil, nil
+}
+
+func fitsWithDelta(size uint64, delta int64) bool {
+	if delta <= 0 {
+		return size <= MaxDocumentBytes+uint64(-delta)
+	}
+	return delta <= MaxDocumentBytes && size <= MaxDocumentBytes-uint64(delta)
+}
+
+func planBrowserArchive(item rawItem) (*browserArchive, error) {
 	// Use the prospective row so an edit's prior current note is included.
 	fields, _, err := itemFields(item.raw)
 	if err != nil {
-		return nil, size, err
+		return nil, err
 	}
 	var entries, refs []json.RawMessage
 	if json.Unmarshal(fields["note_history"], &entries) != nil || entries == nil {
-		return nil, size, invalid("invalid_note_history")
+		return nil, invalid("invalid_note_history")
 	}
 	if len(entries) == 0 {
-		return nil, size, nil
+		return nil, nil
 	}
 	if raw, ok := fields["note_history_archives"]; ok &&
 		(json.Unmarshal(raw, &refs) != nil || refs == nil) {
-		return nil, size, invalid("invalid_history_archive")
+		return nil, invalid("invalid_history_archive")
 	}
 
 	id := strconv.FormatInt(item.id, 10)
@@ -108,7 +262,7 @@ func archiveBrowserItem(tx *bolt.Tx, item rawItem, size documentSize) (*rawItem,
 		"domain": quotedDomain, "todo_id": json.RawMessage(id), "entries": encodeArray(entries),
 	})
 	if len(segment) > MaxDocumentBytes {
-		return nil, size, nil
+		return nil, nil
 	}
 	sha := sha256.Sum256(segment)
 	sum := hex.EncodeToString(sha[:])
@@ -118,45 +272,54 @@ func archiveBrowserItem(tx *bolt.Tx, item rawItem, size documentSize) (*rawItem,
 		"bytes": len(segment), "entries": len(entries),
 	})
 	if err != nil {
-		return nil, size, err
+		return nil, err
 	}
+	// Keep the previous refs separate from the proposed reference.
 	fields["note_history_archives"] = encodeArray(append(refs, reference))
 	fields["note_history"] = json.RawMessage("[]")
 	compacted := encodeObject(fields)
 	before, err := measureJSON(item.raw, 2)
 	if err != nil {
-		return nil, size, err
+		return nil, err
 	}
 	after, err := measureJSON(compacted, 2)
 	if err != nil {
-		return nil, size, err
+		return nil, err
 	}
-	// A replacement keeps the same item count and root separators.
-	remaining, err := subtractSize(size, before)
-	if err != nil {
-		return nil, size, err
+	if after.Raw >= before.Raw && after.Pretty >= before.Pretty {
+		return nil, nil
 	}
-	nextSize, err := sumSize(remaining, after)
-	if err != nil {
-		return nil, size, err
-	}
-	if !size.reducesOverflow(nextSize) {
-		return nil, size, nil
-	}
-	if err := assetio.VerifyHistoryReferences(item.id, refs, func(sha string) ([]byte, error) {
-		asset := tx.Bucket(bBlobs).Get([]byte(sha))
-		if asset == nil {
-			return nil, invalid("history_asset_missing")
+	return &browserArchive{
+		item:              rawItem{id: item.id, raw: compacted, fields: fields},
+		archiveSizeChange: archiveSizeChange{before: before, after: after},
+		previous:          refs,
+		asset:             Asset{SHA256: sum, OriginalPath: "note-history-v1/" + file, Kind: "note-history", Bytes: segment},
+	}, nil
+}
+
+// Only the final, fitting selection reaches this point. Validate its old
+// references before putting any new blobs in the existing write transaction.
+func applyBrowserArchives(tx *bolt.Tx, items []rawItem, planned map[int64]int, archives []browserArchive) ([]rawItem, error) {
+	for _, archive := range archives {
+		if err := assetio.VerifyHistoryReferences(archive.item.id, archive.previous, func(sha string) ([]byte, error) {
+			asset := tx.Bucket(bBlobs).Get([]byte(sha))
+			if asset == nil {
+				return nil, invalid("history_asset_missing")
+			}
+			return asset, nil
+		}); err != nil {
+			return nil, invalid("invalid_history_archive")
 		}
-		return asset, nil
-	}); err != nil {
-		return nil, size, invalid("invalid_history_archive")
 	}
-	_, err = putAsset(tx, Asset{
-		SHA256: sum, OriginalPath: "note-history-v1/" + file, Kind: "note-history", Bytes: segment,
-	})
-	if err != nil {
-		return nil, size, err
+	for _, archive := range archives {
+		if _, err := putAsset(tx, archive.asset); err != nil {
+			return nil, err
+		}
+		if i, ok := planned[archive.item.id]; ok {
+			items[i] = archive.item
+		} else {
+			items = append(items, archive.item)
+		}
 	}
-	return &rawItem{id: item.id, raw: compacted, fields: fields}, nextSize, nil
+	return items, nil
 }

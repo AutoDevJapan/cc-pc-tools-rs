@@ -12,11 +12,16 @@ import (
 	"time"
 )
 
+type askOwnedStdinExchange interface {
+	io.WriterTo
+	io.Closer
+}
+
 // This owner is created from this attempt's os.Pipe, before Cmd.Start.
 // Cmd receives only the read end. The parent owns and observes its writer.
-type unslopHistoryStdin struct {
+type askOwnedStdin struct {
 	reader, writer *softwareOwnedFile
-	exchange *unslopHistoryExchange
+	exchange askOwnedStdinExchange
 	mu sync.Mutex
 	started, finished, copyFinished, copyFailed bool
 	done chan struct{}
@@ -31,21 +36,25 @@ type unslopHistoryStdinFacts struct {
 	ReaderCloseFailed bool
 }
 
+func (f unslopHistoryStdinFacts) complete() bool {
+	return f.CopyStarted && f.CopyFinished && !f.CopyFailed && f.CloseAttempted &&
+		f.CloseCompleted && !f.CloseFailed && !f.ReaderCloseFailed
+}
+
 // Package-private fault injection only changes a newly created owned pipe.
 type unslopHistoryStdinFaultKey struct{}
 type unslopHistoryStdinFaults struct {
 	protectWriter bool
-	owner *unslopHistoryStdin
+	owner *askOwnedStdin
 }
 
-func newUnslopHistoryStdin(exchange *unslopHistoryExchange) (*unslopHistoryStdin,error) {
-	if exchange==nil {return nil,errors.New("history_protocol_unavailable")}
+func newAskOwnedStdin(exchange askOwnedStdinExchange) (*askOwnedStdin,error) {
 	reader,writer,err:=os.Pipe()
 	if err!=nil {return nil,err}
-	return &unslopHistoryStdin{reader:newSoftwareOwnedFile(reader),writer:newSoftwareOwnedFile(writer),exchange:exchange,done:make(chan struct{})},nil
+	return &askOwnedStdin{reader:newSoftwareOwnedFile(reader),writer:newSoftwareOwnedFile(writer),exchange:exchange,done:make(chan struct{})},nil
 }
 
-func (owner *unslopHistoryStdin) start() {
+func (owner *askOwnedStdin) start() {
 	owner.mu.Lock()
 	if owner.started {owner.mu.Unlock();return}
 	owner.started=true
@@ -66,7 +75,7 @@ func (owner *unslopHistoryStdin) start() {
 	}()
 }
 
-func (owner *unslopHistoryStdin) facts() unslopHistoryStdinFacts {
+func (owner *askOwnedStdin) facts() unslopHistoryStdinFacts {
 	owner.mu.Lock()
 	facts:=unslopHistoryStdinFacts{CopyStarted:owner.started,CopyFinished:owner.copyFinished,CopyFailed:owner.copyFailed}
 	owner.mu.Unlock()
@@ -83,7 +92,7 @@ func (owner *unslopHistoryStdin) facts() unslopHistoryStdinFacts {
 
 // Wait is already finished before this is called. Incomplete writes are
 // interrupted and their original owner remains retained if cleanup fails.
-func (owner *unslopHistoryStdin) finish() unslopHistoryStdinFacts {
+func (owner *askOwnedStdin) finish() unslopHistoryStdinFacts {
 	owner.mu.Lock()
 	started:=owner.started
 	owner.mu.Unlock()
@@ -101,7 +110,7 @@ func (owner *unslopHistoryStdin) finish() unslopHistoryStdinFacts {
 }
 
 
-func (owner *unslopHistoryStdin) Close() error {
+func (owner *askOwnedStdin) Close() error {
 	owner.closeOnce.Do(func(){
 		_ = owner.exchange.Close()
 		writerDone:=owner.writer.closeAsync()
@@ -139,8 +148,9 @@ func (owner *unslopHistoryStdin) Close() error {
 	return owner.closeErr
 }
 
-func prepareUnslopHistoryStdin(ctx context.Context, exchange *unslopHistoryExchange) (*unslopHistoryStdin,error) {
-	owner,err:=newUnslopHistoryStdin(exchange)
+func prepareUnslopHistoryStdin(ctx context.Context, exchange *unslopHistoryExchange) (*askOwnedStdin,error) {
+	if exchange==nil {return nil,errors.New("history_protocol_unavailable")}
+	owner,err:=newAskOwnedStdin(exchange)
 	if err!=nil {return nil,err}
 	if fault,_:=ctx.Value(unslopHistoryStdinFaultKey{}).(*unslopHistoryStdinFaults);fault!=nil {
 		fault.owner=owner

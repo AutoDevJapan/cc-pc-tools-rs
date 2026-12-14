@@ -420,7 +420,11 @@ func captureUnslopRelease(ctx context.Context, access unslopCaptureAccess) (resu
 		receipt.ProducerReaped = true
 		return true
 	})
-	if !pinned || callbacks != 1 || pending == nil || ctx.Err() != nil {
+	if ctx.Err() != nil {
+		result.Reason = "unslop_cancelled"
+		return
+	}
+	if !pinned || callbacks != 1 || pending == nil {
 		return
 	}
 	closed = true

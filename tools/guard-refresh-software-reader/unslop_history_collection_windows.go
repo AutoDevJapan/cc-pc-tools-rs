@@ -4,7 +4,7 @@ package main
 
 // Recorded only from the existing strict collector's final native observation.
 // These fields report collection; they do not issue a history or packet grant.
-type unslopHistoryCollectionObservation struct {
+type askStrictJobObservation struct {
 	rootPID uint32
 	rootCreation uint64
 	observed, signalled, total uint32
@@ -13,14 +13,16 @@ type unslopHistoryCollectionObservation struct {
 
 // Run after the supervisor's deferred handle closes. Never change Reaped here:
 // a protocol response or a diagnostic cannot repair an uncollected native Job.
-func publishUnslopHistoryCollection(result *askChildResult, observed *unslopHistoryCollectionObservation) {
-	if result == nil || observed == nil { return }
+func (observed *askStrictJobObservation) publish(result *askChildResult, history bool) {
 	result.CollectionObserved = observed.observed
 	result.CollectionSignalled = observed.signalled
 	result.CollectionTotal = observed.total
 	result.CollectionTotalKnown = observed.totalKnown
 	result.CollectionRootPID = observed.rootPID
 	result.CollectionRootCreation = observed.rootCreation
+	if !history {
+		return
+	}
 	result.CollectionReason = "history_job_collection_unavailable"
 	if observed.collected && result.Started && result.Assigned && result.WaitVerified && result.Reaped &&
 		observed.totalKnown && observed.total > 0 && observed.observed == observed.total &&
@@ -48,9 +50,7 @@ func unslopHistoryChildComplete(result askChildResult) bool {
 		capture.NativeProcess == nil || !askStrictJobResultComplete(result, *capture.NativeProcess) {
 		return false
 	}
-	stdin := capture.historyStdin
-	return stdin.CopyStarted && stdin.CopyFinished && !stdin.CopyFailed && stdin.CloseAttempted &&
-		stdin.CloseCompleted && !stdin.CloseFailed && !stdin.ReaderCloseFailed && capture.Complete &&
+	return capture.historyStdin.complete() && capture.Complete &&
 		!capture.Overflow && capture.protocolReason == "history_protocol_complete" &&
 		capture.protocolWritesComplete && !capture.protocolWriteFailed && !capture.protocolIOFailed
 }

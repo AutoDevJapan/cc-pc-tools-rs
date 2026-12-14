@@ -58,17 +58,17 @@ func TestUnslopHistoryCurrentConsumerRequiresStrictSameRootCollection(t *testing
 }
 
 func TestUnslopHistoryCollectionProjectionDoesNotRepairNativeFailure(t *testing.T) {
-	observation := &unslopHistoryCollectionObservation{rootPID: 7, rootCreation: 11, observed: 1, signalled: 1, total: 1, totalKnown: true, collected: true}
+	observation := &askStrictJobObservation{rootPID: 7, rootCreation: 11, observed: 1, signalled: 1, total: 1, totalKnown: true, collected: true}
 	for _, reaped := range []bool{false, true} {
 		result := historyCollectedTestResult()
 		result.Reaped = reaped
-		publishUnslopHistoryCollection(&result, observation)
+		observation.publish(&result, true)
 		if result.Reaped != reaped { t.Fatal("projection changed native collection") }
 		if unslopHistoryChildComplete(result) != reaped { t.Fatal("deferred close failure lost") }
 	}
 	result := historyCollectedTestResult()
 	observation.totalKnown = false
-	publishUnslopHistoryCollection(&result, observation)
+	observation.publish(&result, true)
 	if result.CollectionTotalKnown || unslopHistoryChildComplete(result) { t.Fatal("unknown total became proof") }
 }
 

@@ -209,24 +209,30 @@ func executeUnslopReleasePlan(ctx context.Context, prepare bool, plan unslopRele
 	return result
 }
 
-const unslopCaptureSource = "0c12029d1a383f406bd0bdbf87d40bc2af1b1279"
-const unslopCaptureTree = "b1888c01a2710fd4a47c88f171e08139da908fde"
+const unslopCaptureSource = "1bd3b151dad2da57a065658b69702da95336a880"
+const unslopCaptureTree = "f4cb18dd3ed6a506c03a428aab973bfbd3dd60ab"
 const unslopCaptureDomain = "godd-unslop-captured-release-v1"
-const unslopCaptureRoot = unslopSourceRoot + "/target/unslop-captured-release-v1"
+const unslopCaptureRoot = unslopSourceRoot + "/target/unslop-captured-release-1bd3b151dad2"
 const unslopCaptureOutput = unslopCaptureRoot + "/cargo/release/godd-unslop.exe"
 
 func unslopCaptureSourceBlobs() map[string]string {
 	return map[string]string{
-		"Cargo.toml":                             "1066eed16fb9ca324f4359b8c7a09d6e570b3d4c",
-		"Cargo.lock":                             "6837c52b654881ab1e8a32486631a3434acd4738",
-		"src/lib.rs":                             "234cb4f5d804e9ece0bb1c59ffdec05e8a6cea10",
-		"src/main.rs":                            "dae4d56981b05c4511f39e4638ba34cfdedc5881",
-		"src/relationships.rs":                   "3337013281256bc3dc6bc1913550218bd77de1cb",
-		"src/rewrite.rs":                         "c47aabc72ec5804712f06564de71de7c104c7141",
-		"src/rpc.rs":                             "7aab0b15b283e2ad727d4a7e5ec96903cdd3453d",
-		"src/skill.rs":                           "e61886a7eec4cf565671689e607b9634e4524de2",
-		"src/style.rs":                           "716bf2ba1bade500dc74c00c0dd5baf3b4d012bd",
-		"docs/distribution/godd-unslop-SKILL.md": "697fd9503e9800d568f7062dfd6decb34fe9ef9b",
+		".gitattributes":                         "3403225fd205479425d02934cc0ae8e1b8d873cb",
+		"Cargo.lock":                             "5c2827a6444df81484bc67b3fccbfef8340b478f",
+		"Cargo.toml":                             "cc12d831c42c4f8d96d9d5d213f21d2e78409dd6",
+		"docs/distribution/godd-unslop-SKILL.md": "4bd529443afd797b3ab06038c44bbface7b418eb",
+		"src/claude_display.rs":                  "6657f8c7f7b939f31e39d0491545dc31707f4e75",
+		"src/claude_display/windows_cache.rs":    "d5e56d0421b896d00bcded0bfd212db75d96b752",
+		"src/format.rs":                          "33d4e62843d2f277888960e22e2164aa5daa6aff",
+		"src/lib.rs":                             "c0b8add51724aafd79c8be5d796baf654da7edb6",
+		"src/main.rs":                            "a065df2ff4beae22b11b29c51c0efd78f3bb3535",
+		"src/relationships.rs":                   "4e546a6d4239259c97b27ee35e2d1a6be5cf5e51",
+		"src/repository_skill.rs":                "35349aabb26956a069ac9c098a28c5028cd1926c",
+		"src/repository_skill/unix_metadata.rs":  "93b54676cb5033ebba0175a2da80eb848088674c",
+		"src/rewrite.rs":                         "9c353f916af3bf026c3e614178ccb59549853f57",
+		"src/rpc.rs":                             "96588391c0dbdea04826836e00eff98cddacf94d",
+		"src/skill.rs":                           "d1aafcaba874bbd73ca365ad1a222507414e5209",
+		"src/style.rs":                           "3f571c81feb21ad1ed07a26151bbfa881a8e6e73",
 	}
 }
 

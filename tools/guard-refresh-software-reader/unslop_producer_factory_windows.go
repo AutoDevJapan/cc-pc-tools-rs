@@ -88,11 +88,11 @@ func (e *unslopFactoryCheckError) Error() string { return e.reason.Error() }
 
 func (e *unslopFactoryCheckError) Unwrap() []error { return []error{e.reason, e.cause} }
 
-type unslopPrelaunchCheckError struct{ cause error }
+type unslopPrelaunchError struct{ cause error }
 
-func (e *unslopPrelaunchCheckError) Error() string { return errUnslopFactoryLaunch.Error() }
+func (e *unslopPrelaunchError) Error() string { return errUnslopFactoryLaunch.Error() }
 
-func (e *unslopPrelaunchCheckError) Unwrap() error { return e.cause }
+func (e *unslopPrelaunchError) Unwrap() error { return e.cause }
 
 func observeUnslopExecution(ctx context.Context, lease unslopProducerFactoryLease, purpose unslopToolchainPurpose, inputs unslopCapturedInputs, roots rustToolchainRoots) (unslopExecutionObservation, error) {
 	if err := ctx.Err(); err != nil {
@@ -178,14 +178,18 @@ func openUnslopFactorySession(ctx context.Context, purpose unslopToolchainPurpos
 	session.start = func(ctx context.Context, wanted askProducerExpected, hold func(context.Context, askNativeProcess, askProducerReady) bool) (askProducerWorkerResult, error) {
 		current, err := observeUnslopExecution(ctx, lease, purpose, inputs, roots)
 		if err != nil {
-			return askProducerWorkerResult{}, &unslopPrelaunchCheckError{cause: err}
+			return askProducerWorkerResult{}, &unslopPrelaunchError{cause: err}
 		}
 		if current != initial || wanted != expected || ctx.Err() != nil {
 			return askProducerWorkerResult{}, errUnslopFactoryLaunch
 		}
-		return lease.Start(ctx, launch, func(ctx context.Context, actual unslopWorkerLaunch, root askNativeProcess, ready askProducerReady) bool {
+		worker, err := lease.Start(ctx, launch, func(ctx context.Context, actual unslopWorkerLaunch, root askNativeProcess, ready askProducerReady) bool {
 			return actual == launch && hold(ctx, root, ready)
 		})
+		if err != nil && !worker.Child.Started && worker.root == (askNativeProcess{}) {
+			return worker, &unslopPrelaunchError{cause: err}
+		}
+		return worker, err
 	}
 	session.evidence = func(ctx context.Context, root askNativeProcess, ready askProducerReady) (unslopHeldCompilerEvidence, error) {
 		current, err := observeUnslopExecution(ctx, lease, purpose, inputs, roots)
@@ -269,15 +273,14 @@ func observeUnslopPrelaunchFailure(result *unslopCaptureResult, run *unslopProdu
 	default:
 		return
 	}
-	var check *unslopPrelaunchCheckError
-	if !errors.As(run.err, &check) {
+	var prelaunch *unslopPrelaunchError
+	if !errors.As(run.err, &prelaunch) {
 		return
 	}
-	report := softwareCleanupFacts(check)
+	report := softwareCleanupFacts(prelaunch)
 	result.Cleanup.PrelaunchCleanupAttempted = report.Attempted
 	result.Cleanup.PrelaunchCleanupUnconfirmed = report.Failed
-	result.Cleanup.PrelaunchCleanupFailed = report.Failed > 0 || errors.Is(check, errSoftwareCleanupUnconfirmed)
-	// Cancellation returned by the check adds a fact without reclassifying
-	// the capture. The outer context is classified by the capture controller.
-	result.Cancelled = result.Cancelled || errors.Is(check, context.Canceled) || errors.Is(check, context.DeadlineExceeded)
+	result.Cleanup.PrelaunchCleanupFailed = report.Failed > 0 || errors.Is(prelaunch, errSoftwareCleanupUnconfirmed)
+	// Record cancellation before launch without changing the controller's reason.
+	result.Cancelled = result.Cancelled || errors.Is(prelaunch, context.Canceled) || errors.Is(prelaunch, context.DeadlineExceeded)
 }

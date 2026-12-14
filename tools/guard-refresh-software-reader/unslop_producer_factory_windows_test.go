@@ -21,6 +21,7 @@ type unslopFactoryTestLease struct {
 	worker                                 askProducerWorkerResult
 	pending                                syntheticUnslopPending
 	executionError                         func() error
+	startFailure                           func() (askProducerWorkerResult, error)
 	mode                                   string
 	acquired, observations, starts, stages int
 }
@@ -136,6 +137,11 @@ func (l *unslopFactoryTestLease) Start(ctx context.Context, launch unslopWorkerL
 		launch.args[2] != manifest || launch.args[3] != l.execution.cargoDrive ||
 		launch.execution.workerImage != l.execution.workerImage || launch.execution.windowsLink != l.execution.windowsLink {
 		return askProducerWorkerResult{}, errors.New("fixture received an unbound launch")
+	}
+	if l.startFailure != nil {
+		result, err := l.startFailure()
+		l.worker = result
+		return result, err
 	}
 	ready := l.fixture.ready
 	ready.Nonce = launch.args[1]
@@ -424,6 +430,85 @@ func TestUnslopFactoryPreservesCheckCleanupBeforeWorkerStarts(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestUnslopFactoryPreservesStartCleanupBeforeWorkerStarts(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason              string
+		cancelStart, cancelCaller bool
+		started, wantCancelled    bool
+	}{
+		{name: "ordinary-failure", reason: "capture_producer_failed_or_uncollected"},
+		{name: "start-cancelled", reason: "capture_producer_failed_or_uncollected", cancelStart: true, wantCancelled: true},
+		{name: "caller-also-cancelled", reason: "unslop_cancelled", cancelStart: true, cancelCaller: true, wantCancelled: true},
+		{name: "started-but-uncollected", reason: "capture_cleanup_failed_preserved", cancelStart: true, started: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			lease := syntheticUnslopFactoryLease(t)
+			rechecks := 0
+			lease.execution.rust.Recheck = func(context.Context) error {
+				rechecks++
+				return nil
+			}
+			var order []int
+			first := &historyCleanupTestCloser{id: 1, order: &order}
+			second := &historyCleanupTestCloser{id: 2, order: &order, fail: true}
+			lease.startFailure = func() (askProducerWorkerResult, error) {
+				if tc.cancelCaller {
+					cancel()
+				}
+				cause := errors.New(captureCleanupPrivateDetail)
+				if tc.cancelStart {
+					cause = errors.Join(cause, context.Canceled)
+				}
+				var worker askProducerWorkerResult
+				worker.Child.Started = tc.started
+				return worker, finishSoftwareAcquisition(cause, first, second)
+			}
+
+			factory := lease.factory()
+			var out bytes.Buffer
+			code := runUnslopPurpose(ctx, []string{"--capture-unslop-release"}, &out, unslopPurposeRuntime{captureFactory: &factory})
+			if bytes.Contains(out.Bytes(), []byte(captureCleanupPrivateDetail)) ||
+				bytes.Contains(out.Bytes(), []byte("private cleanup detail")) {
+				t.Fatal("private Start or Close error reached JSON")
+			}
+			var result captureCleanupTestResult
+			if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+				t.Fatal(err)
+			}
+			if code != 1 || result.Reason != tc.reason || result.Cancelled != tc.wantCancelled ||
+				result.Qualified || result.ReceiptPublished || result.Receipt != nil {
+				t.Errorf("unexpected Start result: exit=%d reason=%q cancelled=%t published=%t",
+					code, result.Reason, result.Cancelled, result.ReceiptPublished)
+			}
+			if (ctx.Err() != nil) != tc.cancelCaller {
+				t.Fatal("test did not preserve the requested caller context state")
+			}
+			if lease.acquired != 1 || lease.observations != 2 || rechecks != 2 || lease.starts != 1 ||
+				lease.worker.Child.Started != tc.started || lease.worker.ACKReceived || lease.fixture.opens != 0 ||
+				lease.stages != 0 || lease.pending.commits != 0 || lease.pending.published {
+				t.Fatal("failed Start changed worker, evidence, staging or publication state")
+			}
+			if first.calls != 1 || second.calls != 1 || !historyCleanupRegistryContains(second) {
+				t.Fatal("Start did not attempt both closes and retain the unconfirmed owner")
+			}
+			want := captureCleanupTestFacts{PrelaunchCleanupAttempted: 2, PrelaunchCleanupUnconfirmed: 1, PrelaunchCleanupFailed: true}
+			if tc.started {
+				want = captureCleanupTestFacts{InputCloseFailed: true}
+				if lease.closes != 0 {
+					t.Fatal("uncollected worker's input lease was closed")
+				}
+			} else if lease.closes != 1 {
+				t.Fatal("failed Start did not close the input lease once")
+			}
+			if result.Cleanup == nil || *result.Cleanup != want {
+				t.Fatalf("cleanup=%+v, want %+v", result.Cleanup, want)
+			}
+		})
 	}
 }
 

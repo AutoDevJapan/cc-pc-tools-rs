@@ -292,6 +292,14 @@ func (s *Server) routes() {
 		e := s.Store.Release(q.LeaseID)
 		result(w, map[string]bool{"ok": e == nil}, e)
 	})
+	s.mux.HandleFunc("POST /api/v1/commit-size", func(w http.ResponseWriter, r *http.Request) {
+		var q store.CommitRequest
+		if !decode(w, r, &q) {
+			return
+		}
+		e := s.Store.CheckCommitSize(q)
+		result(w, map[string]bool{"ok": e == nil}, e)
+	})
 	s.mux.HandleFunc("POST /api/v1/commit", func(w http.ResponseWriter, r *http.Request) {
 		var q store.CommitRequest
 		if !decode(w, r, &q) {

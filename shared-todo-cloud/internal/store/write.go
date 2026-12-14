@@ -73,7 +73,7 @@ func (s *Store) Commit(req CommitRequest) (CommitResult, error) {
 		if _, err := requireLease(tx, req.LeaseID, s.now().UTC()); err != nil {
 			return err
 		}
-		result, err = mutate(tx, req.RequestID, hash, req.BaseRevision, req.BaseStateID, nil, req.Upserts, req.DeleteIDs, req.Meta)
+		result, err = mutate(tx, req.RequestID, hash, req.BaseRevision, req.BaseStateID, nil, req.Upserts, req.DeleteIDs, req.Meta, saveSnapshot)
 		if err != nil {
 			return err
 		}
@@ -92,7 +92,35 @@ func (s *Store) Commit(req CommitRequest) (CommitResult, error) {
 	return result, nil
 }
 
+// CheckCommitSize runs under the same lease, revision and state checks as
+// Commit. It allocates no operation ID and cannot apply a change.
+func (s *Store) CheckCommitSize(req CommitRequest) error {
+	if req.RequestID != "" {
+		return invalid("commit_size_check_requires_no_operation_id")
+	}
+	return s.view(func(tx *bolt.Tx) error {
+		if _, err := requireLease(tx, req.LeaseID, s.now().UTC()); err != nil {
+			return err
+		}
+		if _, err := mutate(tx, "", "", req.BaseRevision, req.BaseStateID, nil, req.Upserts, req.DeleteIDs, req.Meta, checkSizeOnly); err != nil {
+			return err
+		}
+		_, err := requireLease(tx, req.LeaseID, s.now().UTC())
+		return err
+	})
+}
+
 func (s *Store) Update(req UpdateRequest) (CommitResult, error) {
+	return s.update(req, saveSnapshot)
+}
+
+// UpdateWithHistory is the authenticated browser save. The existing transaction
+// retains ownership of the revision, affected rows and operation receipt.
+func (s *Store) UpdateWithHistory(req UpdateRequest) (CommitResult, error) {
+	return s.update(req, saveWithHistory)
+}
+
+func (s *Store) update(req UpdateRequest, mode mutationMode) (CommitResult, error) {
 	if err := identifier(req.RequestID); err != nil {
 		return CommitResult{}, err
 	}
@@ -113,7 +141,7 @@ func (s *Store) Update(req UpdateRequest) (CommitResult, error) {
 		if err := noActiveLease(tx, s.now().UTC()); err != nil {
 			return err
 		}
-		result, err = mutate(tx, req.RequestID, hash, req.BaseRevision, req.BaseStateID, req.Creates, req.Upserts, req.DeleteIDs, req.Meta)
+		result, err = mutate(tx, req.RequestID, hash, req.BaseRevision, req.BaseStateID, req.Creates, req.Upserts, req.DeleteIDs, req.Meta, mode)
 		return err
 	})
 	if err != nil {
@@ -128,8 +156,16 @@ type rawItem struct {
 	fields map[string]json.RawMessage
 }
 
+type mutationMode uint8
+
+const (
+	saveSnapshot mutationMode = iota
+	checkSizeOnly
+	saveWithHistory
+)
+
 func mutate(tx *bolt.Tx, requestID, hash string, base uint64, baseStateID string, creates, upserts []json.RawMessage,
-	deletes []int64, meta json.RawMessage) (CommitResult, error) {
+	deletes []int64, meta json.RawMessage, mode mutationMode) (CommitResult, error) {
 	current := revision(tx)
 	if current != base {
 		return CommitResult{}, &Error{Code: CodeConflict, Reason: "stale_revision", Revision: current}
@@ -198,6 +234,15 @@ func mutate(tx *bolt.Tx, requestID, hash string, base uint64, baseStateID string
 	meta, next, err = normalizedMeta(meta, next, false)
 	if err != nil {
 		return CommitResult{}, err
+	}
+	switch mode {
+	case checkSizeOnly:
+		return CommitResult{}, checkCandidateSize(tx, items, deletes, meta)
+	case saveWithHistory:
+		items, err = compactBrowserUpdate(tx, items, deletes, meta)
+		if err != nil {
+			return CommitResult{}, err
+		}
 	}
 	change := Change{Revision: current + 1, Upserts: make([]json.RawMessage, 0, len(items)),
 		DeleteIDs: append([]int64{}, deletes...), Meta: meta}

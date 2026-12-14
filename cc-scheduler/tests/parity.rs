@@ -2673,6 +2673,39 @@ impl Fixture {
     }
 }
 #[test]
+fn history_archive_returns_the_committed_scheduler_row() {
+    let mut fixture = Fixture::new();
+    fixture.put(item(1, "other", "wait", &[]));
+    let mut db = fixture.e.todo().unwrap();
+    let row = &mut db["items"][0];
+    row["note"] = json!("keep current note");
+    row["wait_on"] = json!([2]);
+    row["jobs"] = json!(["fixture-owner"]);
+    row["scheduler"] = json!({"job": "fixture-owner", "phase": "waiting"});
+    row["note_history"] = json!([{"note": "", "unknown": [1, null]}, "duplicate", "duplicate"]);
+    let payload = cc_job_policy::todo_store::MAX_BYTES - 4096 - encode(&db, 1).len();
+    db["items"][0]["note_history"][0]["note"] = json!("x".repeat(payload));
+    write_json(&fixture.e.todo_path, &db, 1).unwrap();
+
+    // Increase a non-note field to cross the capacity ceiling. The compare-and-swap
+    // caller must receive the actual row, including newly committed archive refs.
+    let saved = fixture
+        .e
+        .edit(&json!(1), |row| {
+            row["scheduler"]["result_summary"] = json!("r".repeat(8192));
+        })
+        .unwrap();
+    assert_eq!(saved, fixture.get(1));
+    assert_eq!(saved["note"], "keep current note");
+    assert_eq!(saved["jobs"], json!(["fixture-owner"]));
+    assert_eq!(saved["scheduler"]["job"], "fixture-owner");
+    assert_eq!(saved["wait_on"], json!([2]));
+    assert_eq!(saved["note_history_archives"].as_array().unwrap().len(), 1);
+    let history = cc_job_policy::todo_history::page(&fixture.e.todo_path, &saved, 0, 3).unwrap();
+    assert!(history["entries"] == db["items"][0]["note_history"]);
+}
+
+#[test]
 fn test_dispatch_uses_priority_and_marks_doing() {
     let mut f = Fixture::new();
     for (id, project) in [(1, "other"), (2, "GoDD-AO"), (3, "civ6")] {

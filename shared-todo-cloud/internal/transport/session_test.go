@@ -127,6 +127,8 @@ func (l *fakeLedger) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		page.HasMore = page.NextAfter < l.rev
 		out(page)
+	case "/api/v1/commit-size":
+		out(map[string]bool{"ok": true})
 	case "/api/v1/commit":
 		b, _ := io.ReadAll(r.Body)
 		var commit Commit

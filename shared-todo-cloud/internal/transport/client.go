@@ -109,10 +109,10 @@ func requestID() (string, error) {
 func (c *Client) call(ctx context.Context, method, path string, body []byte, out any) error {
 	return c.callLimit(ctx, method, path, body, out, maxWireBytes)
 }
-func (c *Client) callLimit(ctx context.Context, method, path string, body []byte, out any, limit int64) error {
+func (c *Client) request(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, bytes.NewReader(body))
 	if err != nil {
-		return errors.New("todo_remote_request_failed")
+		return nil, errors.New("todo_remote_request_failed")
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Content-Type", "application/json")
@@ -121,7 +121,15 @@ func (c *Client) callLimit(ctx context.Context, method, path string, body []byte
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return errors.New("todo_remote_network_failed")
+		return nil, errors.New("todo_remote_network_failed")
+	}
+	return resp, nil
+}
+
+func (c *Client) callLimit(ctx context.Context, method, path string, body []byte, out any, limit int64) error {
+	resp, err := c.request(ctx, method, path, body)
+	if err != nil {
+		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -150,6 +158,7 @@ func (c *Client) version(ctx context.Context) (Version, error) {
 	err := c.callLimit(ctx, "GET", "/api/v1/version", nil, &v, 4096)
 	return v, err
 }
+
 // The capacity read needs a complete version identity. Watch retains its
 // older-server compatibility through version().
 func (c *Client) capacityVersion(ctx context.Context) (Version, error) {
@@ -252,6 +261,45 @@ func (c *Client) release(ctx context.Context, id string) error {
 
 // An interrupted reply can follow a committed transaction. Query the operation
 // and resend the *same bytes and request ID*, never an edit at a new revision.
+var errArchiveRequired = errors.New("todo_remote_archive_required")
+
+func (c *Client) checkCommitSize(ctx context.Context, commit Commit) error {
+	body, err := encodeJSON(commit)
+	if err != nil {
+		return err
+	}
+	resp, err := c.request(ctx, http.MethodPost, "/api/v1/commit-size", body)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	encoded, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
+	if err != nil || len(encoded) > 4096 {
+		return errors.New("todo_remote_invalid_response")
+	}
+	trimmed := bytes.TrimSpace(encoded)
+	if resp.StatusCode == http.StatusNotFound && (len(trimmed) == 0 || string(trimmed) == "404 page not found") {
+		// The original server still performs its transaction-bound size check.
+		return nil
+	}
+	var reply struct {
+		OK     bool
+		Code   string
+		Reason string
+	}
+	if resp.StatusCode == http.StatusRequestEntityTooLarge &&
+		json.Unmarshal(encoded, &reply) == nil && reply.Code == "invalid" && reply.Reason == "document_too_large" {
+		return errArchiveRequired
+	}
+	if resp.StatusCode != http.StatusOK {
+		return &HTTPError{resp.StatusCode}
+	}
+	if json.Unmarshal(encoded, &reply) != nil || !reply.OK {
+		return errors.New("todo_remote_invalid_response")
+	}
+	return nil
+}
+
 func (c *Client) commit(ctx context.Context, commit Commit) (Receipt, error) {
 	body, err := encodeJSON(commit)
 	if err != nil {
@@ -288,6 +336,26 @@ func (c *Client) commitBody(ctx context.Context, requestID string, body []byte) 
 		}
 	}
 	return Receipt{}, &CommitUnconfirmed{}
+}
+
+func (c *Client) historyAsset(ctx context.Context, sha string, size int64) ([]byte, error) {
+	resp, err := c.request(ctx, http.MethodGet, "/api/v1/assets/"+sha, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, &HTTPError{resp.StatusCode}
+	}
+	if resp.Header.Get("X-Content-SHA256") != sha ||
+		(resp.ContentLength >= 0 && resp.ContentLength != size) {
+		return nil, errors.New("todo_remote_history_asset_mismatch")
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, size+1))
+	if err != nil || int64(len(b)) != size || digest(b) != sha {
+		return nil, errors.New("todo_remote_history_asset_mismatch")
+	}
+	return b, nil
 }
 
 func (c *Client) putAsset(ctx context.Context, sha, path, kind string, b []byte) error {

@@ -4,11 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"autodevjapan/shared-todo-cloud/internal/httpapi"
+	"autodevjapan/shared-todo-cloud/internal/store"
 )
 
 // This opt-in fixture uses freshly built test binaries, never installed tools.
@@ -286,5 +292,365 @@ func TestRustDirectWritersPreserveUnconfirmedOutcome(t *testing.T) {
 				t.Fatal("unknown result fell back to a local write or lost journal")
 			}
 		})
+	}
+}
+
+func TestRustCLIEditAtCapacityUploadsHistoryBeforeCommit(t *testing.T) {
+	testRustCLIEditAtCapacity(t, false)
+}
+
+func TestRustCLIEditWithLargerCloudSpellingStillArchives(t *testing.T) {
+	testRustCLIEditAtCapacity(t, true)
+}
+
+// Fill the real PC size limit with indentation in an old history entry. This
+// keeps its compact snapshot, uploaded segment and later downloads small.
+func addHistoryIndentation(t *testing.T, entry map[string]any, row func() []byte) {
+	t.Helper()
+	const depth = 112                 // Stay below the Rust JSON deserializer's depth limit.
+	const headroom = (8 << 10) + 1024 // Budget for the edit and other rows.
+	nested := func(elements int) json.RawMessage {
+		return json.RawMessage(strings.Repeat("[", depth) + strings.Repeat("0,", elements-1) + "0" + strings.Repeat("]", depth))
+	}
+	entry["fixture_padding"] = nested(1)
+	var pretty bytes.Buffer
+	if err := json.Indent(&pretty, row(), "  ", " "); err != nil {
+		t.Fatal(err)
+	}
+	if pretty.Len() >= store.MaxDocumentBytes-headroom {
+		t.Fatal("expected a small history row before padding")
+	}
+	// Nesting is root items (2), row (1), note_history (1), entry (1),
+	// plus depth. Each further zero adds a comma, LF, indentation, digit.
+	elements := 1 + (store.MaxDocumentBytes-headroom-pretty.Len())/(depth+8)
+	entry["fixture_padding"] = nested(elements)
+	if len(row()) >= 2<<20 {
+		t.Fatal("fixture should fill the pretty limit without a large raw row")
+	}
+}
+
+func testRustCLIEditAtCapacity(t *testing.T, cloudSpelling bool) {
+	t.Helper()
+	cli, bridge := os.Getenv("TODO_REMOTE_TEST_CLI"), os.Getenv("TODO_REMOTE_TEST_BRIDGE")
+	if cli == "" || bridge == "" {
+		t.Skip("fresh CLI and bridge fixture binaries not supplied")
+	}
+	root := t.TempDir()
+	ledger, err := store.Open(filepath.Join(root, "fixture.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ledger.Close() })
+
+	firstHistory := map[string]any{"note": "", "updated": "2026-01-01 08:00", "unknown": []any{1, nil}, "precise": json.RawMessage("0.10000000000000001")}
+	oldEntries := []any{firstHistory, "重複", "重複"}
+	const precise = "0.100000000000000000000000000000000000000000000000000000000000000000001"
+	const exactCount = 400
+	row := map[string]any{
+		"id": 1, "note": "before", "updated": "2026-01-01 09:00", "status": "wait",
+		"spec": "specs/synthetic-existing.md", "jobs": []string{"fixture-worker"}, "wait_on": []int{2},
+		"scheduler":      map[string]any{"job": "fixture-worker", "phase": "waiting"},
+		"owner_reply_id": "fixture-answer", "lastJob": nil, "lastjob": false,
+		"note_history": oldEntries,
+	}
+	if cloudSpelling {
+		numbers := make([]json.RawMessage, exactCount)
+		for i := range numbers {
+			numbers[i] = json.RawMessage(precise)
+		}
+		row["original_numbers"] = numbers
+		// Keep the preserved compact document below the cap even when its pretty form exceeds it.
+		row["compact_values"] = make([]int, 4096)
+	}
+	if cloudSpelling {
+		firstHistory["note"] = "small archived note"
+		addHistoryIndentation(t, firstHistory, func() []byte { return wire(row) })
+	} else {
+		// Retain one physical 64 MiB boundary case for asset transport.
+		var rowPretty bytes.Buffer
+		if err := json.Indent(&rowPretty, wire(row), "  ", " "); err != nil {
+			t.Fatal(err)
+		}
+		firstHistory["note"] = strings.Repeat("x", store.MaxDocumentBytes-(8<<10)-rowPretty.Len())
+	}
+	dependency := json.RawMessage("{\"id\":2,\"note\":\"untouched\",\"status\":\"todo\"}")
+	_, err = ledger.Update(store.UpdateRequest{
+		RequestID: "capacity-fixture-seed",
+		Upserts:   []json.RawMessage{wire(row), dependency},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := ledger.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var beforePretty bytes.Buffer
+	if err = json.Indent(&beforePretty, before.Document, "", " "); err != nil {
+		t.Fatal(err)
+	}
+	if beforePretty.Len() > store.MaxDocumentBytes || beforePretty.Len() < store.MaxDocumentBytes-(16<<10) {
+		t.Fatalf("wrong synthetic starting pretty size: %d", beforePretty.Len())
+	}
+
+	api, err := httpapi.New(ledger, httpapi.Config{AdminToken: strings.Repeat("a", 40), SyncToken: strings.Repeat("s", 40)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := make(chan bool, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/commit" {
+			localArchives, e := filepath.Glob(filepath.Join(root, "pc", "note-history-v1", "*.json"))
+			published := false
+			if e == nil && len(localArchives) == 1 {
+				_, e := ledger.ResolveAsset(localArchives[0])
+				published = e == nil
+			}
+			select {
+			case checked <- published:
+			default:
+			}
+		}
+		api.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+
+	home := filepath.Join(root, "pc")
+	if err = os.Mkdir(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(home, "todo.json")
+	credentials := filepath.Join(home, "fixture.dpapi")
+	err = SaveConfig(credentials, Config{
+		BaseURL: server.URL, SyncToken: strings.Repeat("s", 40), ClientID: "capacity-fixture-pc", CachePath: path,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(home, "todo.remote.json"), wire(map[string]string{"bridge": bridge, "credentials": credentials}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	newNote := strings.Repeat("y", 16<<10)
+	newNotePath := filepath.Join(home, "replacement.txt")
+	if err = os.WriteFile(newNotePath, []byte(newNote), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, cli, "edit", "1", "--note-file", newNotePath, "--expected-note-sha256", digest([]byte("before")))
+	hideCommand(cmd)
+	cmd.Env = append(os.Environ(), "CC_TODO_HOME="+home, "CC_TODO_JOBS="+home)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("remote edit at capacity failed: %v: %s", err, out)
+	}
+	if cloudSpelling {
+		// The original Rust representation of the repeated decimals is 0.1.
+		// The PC path would otherwise select the unarchived commit on that shorter size.
+		shrink := exactCount * (len(precise) - len("0.1"))
+		if beforePretty.Len()+len(newNote)-shrink >= store.MaxDocumentBytes ||
+			beforePretty.Len()+len(newNote) <= store.MaxDocumentBytes {
+			t.Fatal("fixture does not cross between Rust and Cloud sizes")
+		}
+	}
+	select {
+	case published := <-checked:
+		if !published {
+			t.Fatal("archive was unavailable when the root commit started")
+		}
+	default:
+		t.Fatal("remote commit POST was never reached")
+	}
+	after, err := ledger.Snapshot()
+	if err != nil || after.Revision != before.Revision+1 || len(after.Document) >= 64<<10 {
+		t.Fatal("ordinary edit did not commit one compacted remote revision")
+	}
+	saved, rev, err := loadCache(path)
+	if err != nil || rev != after.Revision {
+		t.Fatal("verified cache did not advance with the remote commit")
+	}
+	var actual map[string]json.RawMessage
+	if err = json.Unmarshal(saved.items[1], &actual); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(actual["note"], wire(newNote)) {
+		t.Fatal("current note did not survive")
+	}
+	for _, key := range []string{"status", "spec", "jobs", "wait_on", "scheduler", "owner_reply_id", "lastJob", "lastjob"} {
+		if !bytes.Equal(actual[key], wire(row[key])) {
+			t.Errorf("changed untouched field %s", key)
+		}
+	}
+	if cloudSpelling && bytes.Count(actual["original_numbers"], []byte(precise)) != exactCount {
+		t.Fatal("normal edit did not preserve the Cloud spellings")
+	}
+	if !bytes.Equal(saved.items[2], dependency) {
+		t.Fatal("changed dependency row")
+	}
+	var refs []struct {
+		File   string
+		SHA256 string
+	}
+	if err = json.Unmarshal(actual["note_history_archives"], &refs); err != nil || len(refs) != 1 {
+		t.Fatal("the committed row does not refer to one immutable history segment")
+	}
+	assetPath := filepath.Join(home, "note-history-v1", refs[0].File)
+	alias, err := ledger.ResolveAsset(assetPath)
+	if err != nil || alias.SHA256 != refs[0].SHA256 {
+		t.Fatal("the remote history segment could not be resolved")
+	}
+	asset, err := ledger.Asset(refs[0].SHA256)
+	if err != nil || digest(asset.Bytes) != refs[0].SHA256 || !bytes.Equal(read(t, assetPath), asset.Bytes) {
+		t.Fatal("remote history bytes differ from the published segment")
+	}
+	var archived struct {
+		Entries []json.RawMessage
+	}
+	if err = json.Unmarshal(asset.Bytes, &archived); err != nil || len(archived.Entries) != 4 {
+		t.Fatal("wrong number of archived history entries")
+	}
+	if !bytes.Contains(archived.Entries[0], []byte("0.10000000000000001")) {
+		t.Fatal("archiving changed an untouched number representation")
+	}
+	expected := append(oldEntries, map[string]any{"note": "before", "updated": "2026-01-01 09:00"})
+	for idx, value := range expected {
+		var entry any
+		decoder := json.NewDecoder(bytes.NewReader(archived.Entries[idx]))
+		decoder.UseNumber()
+		if err = decoder.Decode(&entry); err != nil || !bytes.Equal(wire(entry), wire(value)) {
+			t.Errorf("archived entry %d changed", idx)
+		}
+	}
+}
+
+func TestRustCLIReadsAndRestoresHistoryFromAnotherCache(t *testing.T) {
+	cli, bridge := os.Getenv("TODO_REMOTE_TEST_CLI"), os.Getenv("TODO_REMOTE_TEST_BRIDGE")
+	if cli == "" || bridge == "" {
+		t.Skip("fresh CLI and bridge fixture binaries not supplied")
+	}
+	ledger, err := store.Open(filepath.Join(t.TempDir(), "fixture.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ledger.Close() })
+	const originalNumber = "0.100000000000000000000000000000000001"
+	_, err = ledger.Update(store.UpdateRequest{RequestID: "history-computer-seed", Upserts: []json.RawMessage{
+		json.RawMessage("{\"id\":1,\"note\":\"current\",\"wait_on\":[2],\"note_history\":[{\"note\":\"from the first PC\",\"number\":" + originalNumber + "}]}"),
+		json.RawMessage("{\"id\":2,\"note\":\"prerequisite\"}"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	api, err := httpapi.New(ledger, httpapi.Config{AdminToken: strings.Repeat("a", 40), SyncToken: strings.Repeat("s", 40)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(api)
+	t.Cleanup(server.Close)
+
+	newCache := func(id string) string {
+		home := t.TempDir()
+		config := filepath.Join(home, "fixture.dpapi")
+		mustWrite := func(path string, data []byte) {
+			t.Helper()
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := SaveConfig(config, Config{
+			BaseURL: server.URL, SyncToken: strings.Repeat("s", 40), ClientID: id,
+			CachePath: filepath.Join(home, "todo.json"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(filepath.Join(home, "todo.remote.json"), wire(map[string]string{"bridge": bridge, "credentials": config}))
+		return home
+	}
+	run := func(home string, args ...string) []byte {
+		t.Helper()
+		started := time.Now()
+		code, out, stderr := runRustCLIOutcome(t, cli, home, args...)
+		t.Logf("%s: %s", args[0], time.Since(started).Round(time.Millisecond))
+		if code != 0 {
+			t.Fatalf("fixture %v failed (exit %d): %s", args, code, stderr)
+		}
+		return out
+	}
+
+	writer := newCache("source-pc")
+	run(writer, "archive-history", "1", "--apply")
+	before, err := ledger.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := newCache("history-reader")
+	reading := run(reader, "history", "1")
+	if !bytes.Contains(reading, []byte("from the first PC")) {
+		t.Fatal("history entry is missing from a new cache")
+	}
+	unmodified, err := ledger.Snapshot()
+	if err != nil || unmodified.Revision != before.Revision || unmodified.StateID != before.StateID ||
+		!bytes.Equal(unmodified.Document, before.Document) {
+		t.Fatal("reading an archive changed the Cloud ledger")
+	}
+	restore := newCache("history-restorer")
+	result := run(restore, "restore-history", "1", "--apply")
+	if !bytes.Contains(result, []byte("\"saved\":true")) {
+		t.Fatal("restore did not report a confirmed save")
+	}
+	after, err := ledger.Snapshot()
+	if err != nil || after.Revision != before.Revision+1 ||
+		!bytes.Contains(after.Document, []byte(originalNumber)) ||
+		!bytes.Contains(after.Document, []byte("\"wait_on\":[2]")) ||
+		bytes.Contains(after.Document, []byte("\"note_history_archives\"")) {
+		t.Fatal("cross-PC restore did not preserve the exact history and current dependency")
+	}
+
+	// Start a second archival cycle. Another new PC will have no copy of
+	// that accepted segment when it makes the next capacity-bound edit.
+	run(writer, "archive-history", "1", "--apply")
+	current, err := ledger.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows struct {
+		Items []json.RawMessage
+	}
+	if err := json.Unmarshal(current.Document, &rows); err != nil {
+		t.Fatal(err)
+	}
+	row := make(map[string]json.RawMessage)
+	if err := json.Unmarshal(rows.Items[0], &row); err != nil {
+		t.Fatal(err)
+	}
+	nextHistory := map[string]any{"note": "second PC history"}
+	addHistoryIndentation(t, nextHistory, func() []byte {
+		row["note_history"] = wire([]map[string]any{nextHistory})
+		return wire(row)
+	})
+	row["note_history"] = wire([]map[string]any{nextHistory})
+	_, err = ledger.Update(store.UpdateRequest{
+		RequestID: "new-pc-next-history-fixture", BaseRevision: current.Revision, BaseStateID: current.StateID,
+		Upserts: []json.RawMessage{wire(row)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextPC := newCache("next-pc-edit")
+	newNoteFile := filepath.Join(nextPC, "note.txt")
+	if err := os.WriteFile(newNoteFile, []byte(strings.Repeat("y", 16<<10)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run(nextPC, "edit", "1", "--note-file", newNoteFile)
+	item, err := ledger.Item(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var latest []json.RawMessage
+	if err := json.Unmarshal(item.Item, &row); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(row["note_history_archives"], &latest); err != nil || len(latest) != 2 {
+		t.Fatal("normal save in a new cache did not append one archive")
 	}
 }

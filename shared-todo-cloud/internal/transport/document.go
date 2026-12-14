@@ -18,9 +18,11 @@ type document struct {
 	order []int64
 }
 
+var errDocumentTooLarge = errors.New("todo_remote_document_too_large")
+
 func parseDocument(b []byte) (*document, error) {
 	if len(b) > MaxDocumentBytes {
-		return nil, errors.New("todo_remote_document_too_large")
+		return nil, errDocumentTooLarge
 	}
 	b = bytes.TrimPrefix(b, []byte{0xef, 0xbb, 0xbf})
 	var root map[string]json.RawMessage
@@ -141,7 +143,7 @@ func (d *document) bytes() ([]byte, error) {
 		return nil, errors.New("todo_remote_invalid_document")
 	}
 	if len(b) > MaxDocumentBytes {
-		return nil, errors.New("todo_remote_document_too_large")
+		return nil, errDocumentTooLarge
 	}
 	return b, nil
 }

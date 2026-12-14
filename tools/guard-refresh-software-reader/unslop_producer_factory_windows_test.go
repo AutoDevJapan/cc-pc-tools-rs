@@ -109,7 +109,9 @@ func (l *unslopFactoryTestLease) Execution(_ context.Context, purpose unslopTool
 		return unslopHeldExecution{}, errors.New("unexpected execution purpose")
 	}
 	if l.executionError != nil {
-		return unslopHeldExecution{}, l.executionError()
+		if err := l.executionError(); err != nil {
+			return unslopHeldExecution{}, err
+		}
 	}
 	held := l.execution
 	if l.mode == "rust-buffer-substituted-before-start" && l.observations == 2 {
@@ -301,7 +303,7 @@ func TestUnslopFactoryRejectsInvalidConfiguredRustRootsBeforeAcquisition(t *test
 	}
 }
 
-func TestUnslopFactoryPreservesInitialCheckCleanup(t *testing.T) {
+func TestUnslopFactoryPreservesCheckCleanupBeforeWorkerStarts(t *testing.T) {
 	for _, check := range []string{"execution", "rust-recheck"} {
 		for _, tc := range []struct {
 			name           string
@@ -311,6 +313,7 @@ func TestUnslopFactoryPreservesInitialCheckCleanup(t *testing.T) {
 			attemptCleanup bool
 			unconfirmed    bool
 			wantCancelled  bool
+			prelaunch      bool
 		}{
 			{name: "cancel-with-cleanup-failure", cancelContext: true, cause: context.Canceled, attemptCleanup: true, unconfirmed: true, wantCancelled: true},
 			{name: "cancel-with-confirmed-cleanup", cancelContext: true, cause: context.Canceled, attemptCleanup: true, wantCancelled: true},
@@ -318,6 +321,11 @@ func TestUnslopFactoryPreservesInitialCheckCleanup(t *testing.T) {
 			{name: "returned-cancel-with-cleanup-failure", cause: context.Canceled, attemptCleanup: true, unconfirmed: true, wantCancelled: true},
 			{name: "cancel-only", cancelContext: true, returnNil: true, wantCancelled: true},
 			{name: "ordinary-failure"},
+			{name: "ordinary-failure-with-cleanup", attemptCleanup: true, unconfirmed: true},
+			{name: "prelaunch-returned-cancel-with-cleanup", prelaunch: true, cause: context.Canceled, attemptCleanup: true, unconfirmed: true, wantCancelled: true},
+			{name: "prelaunch-context-cancel-with-cleanup", prelaunch: true, cancelContext: true, cause: context.Canceled, attemptCleanup: true, unconfirmed: true, wantCancelled: true},
+			{name: "prelaunch-ordinary-failure-with-cleanup", prelaunch: true, attemptCleanup: true, unconfirmed: true},
+			{name: "prelaunch-ordinary-failure", prelaunch: true},
 		} {
 			t.Run(check+"/"+tc.name, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -326,9 +334,16 @@ func TestUnslopFactoryPreservesInitialCheckCleanup(t *testing.T) {
 				var order []int
 				one := &historyCleanupTestCloser{id: 1, order: &order}
 				two := &historyCleanupTestCloser{id: 2, order: &order, fail: tc.unconfirmed}
+				wantChecks := 1
+				if tc.prelaunch {
+					wantChecks = 2
+				}
 				checks := 0
 				fail := func() error {
 					checks++
+					if checks != wantChecks {
+						return nil
+					}
 					if tc.cancelContext {
 						cancel()
 					}
@@ -364,22 +379,28 @@ func TestUnslopFactoryPreservesInitialCheckCleanup(t *testing.T) {
 					t.Fatal(err)
 				}
 				wantReason := "capture_owner_inputs_unqualified"
-				wantRechecks := 0
+				wantRechecks := wantChecks - 1
 				if check == "rust-recheck" {
 					wantReason = "capture_rust_toolchain_unqualified"
-					wantRechecks = 1
+					wantRechecks = wantChecks
 				}
-				if tc.wantCancelled {
+				if tc.prelaunch {
+					wantReason = "capture_producer_failed_or_uncollected"
+				}
+				if tc.cancelContext || (!tc.prelaunch && tc.wantCancelled) {
 					wantReason = "unslop_cancelled"
 				}
 				if code != 1 || result.Reason != wantReason || result.Cancelled != tc.wantCancelled ||
 					result.Qualified || result.ReceiptPublished || result.Receipt != nil {
-					t.Fatalf("unexpected initial-check result: exit=%d reason=%q cancelled=%t published=%t",
+					t.Errorf("unexpected check result: exit=%d reason=%q cancelled=%t published=%t",
 						code, result.Reason, result.Cancelled, result.ReceiptPublished)
 				}
-				if checks != 1 || lease.acquired != 1 || lease.observations != 1 || rechecks != wantRechecks ||
-					lease.starts != 0 || lease.stages != 0 || lease.closes != 1 {
-					t.Fatal("initial-check failure advanced capture or did not close the input lease once")
+				if (ctx.Err() != nil) != tc.cancelContext {
+					t.Fatal("test did not preserve the requested outer context state")
+				}
+				if checks != wantChecks || lease.acquired != 1 || lease.observations != wantChecks || rechecks != wantRechecks ||
+					lease.starts != 0 || lease.fixture.opens != 0 || lease.stages != 0 || lease.closes != 1 {
+					t.Fatal("failed check advanced capture or did not close the input lease once")
 				}
 				if !tc.attemptCleanup {
 					if result.Cleanup != nil || one.calls != 0 || two.calls != 0 {
@@ -390,9 +411,13 @@ func TestUnslopFactoryPreservesInitialCheckCleanup(t *testing.T) {
 				if one.calls != 1 || two.calls != 1 || historyCleanupRegistryContains(two) != tc.unconfirmed {
 					t.Fatal("partial cleanup did not attempt both closes and retain the unconfirmed owner")
 				}
-				want := captureCleanupTestFacts{BeginCleanupAttempted: 2, BeginCleanupFailed: tc.unconfirmed}
+				unconfirmed := 0
 				if tc.unconfirmed {
-					want.BeginCleanupUnconfirmed = 1
+					unconfirmed = 1
+				}
+				want := captureCleanupTestFacts{BeginCleanupAttempted: 2, BeginCleanupUnconfirmed: unconfirmed, BeginCleanupFailed: tc.unconfirmed}
+				if tc.prelaunch {
+					want = captureCleanupTestFacts{PrelaunchCleanupAttempted: 2, PrelaunchCleanupUnconfirmed: unconfirmed, PrelaunchCleanupFailed: tc.unconfirmed}
 				}
 				if result.Cleanup == nil || *result.Cleanup != want {
 					t.Fatalf("cleanup=%+v, want %+v", result.Cleanup, want)

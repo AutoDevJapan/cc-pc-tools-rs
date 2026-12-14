@@ -307,12 +307,15 @@ type unslopPendingCapture interface {
 
 // These facts supplement the existing reason without exposing resource details.
 type unslopCaptureCleanupFacts struct {
-	BeginCleanupAttempted   int  `json:"begin_cleanup_attempted"`
-	BeginCleanupUnconfirmed int  `json:"begin_cleanup_unconfirmed"`
-	BeginCleanupFailed      bool `json:"begin_cleanup_failed"`
-	PendingAbortFailed      bool `json:"pending_abort_failed"`
-	PendingCloseFailed      bool `json:"pending_close_failed"`
-	InputCloseFailed        bool `json:"input_close_failed"`
+	BeginCleanupAttempted       int  `json:"begin_cleanup_attempted"`
+	BeginCleanupUnconfirmed     int  `json:"begin_cleanup_unconfirmed"`
+	BeginCleanupFailed          bool `json:"begin_cleanup_failed"`
+	PrelaunchCleanupAttempted   int  `json:"prelaunch_cleanup_attempted,omitempty"`
+	PrelaunchCleanupUnconfirmed int  `json:"prelaunch_cleanup_unconfirmed,omitempty"`
+	PrelaunchCleanupFailed      bool `json:"prelaunch_cleanup_failed,omitempty"`
+	PendingAbortFailed          bool `json:"pending_abort_failed"`
+	PendingCloseFailed          bool `json:"pending_close_failed"`
+	InputCloseFailed            bool `json:"input_close_failed"`
 }
 
 type unslopCaptureResult struct {
@@ -547,6 +550,10 @@ func unslopCapturedManifest(inputs unslopCapturedInputs) (string, bool) {
 			}
 			if g.kind == "source" {
 				if expectedSources[p] == "" || expectedSources[p] != f.Blob {
+					return "", false
+				}
+				// The vendor snapshot must use the lock recorded among the held sources.
+				if p == "Cargo.lock" && f.SHA != inputs.LockSHA {
 					return "", false
 				}
 			} else if g.kind == "dependency" {

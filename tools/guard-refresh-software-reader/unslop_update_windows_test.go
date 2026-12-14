@@ -156,7 +156,7 @@ func syntheticUnslopCapture() *unslopSyntheticCapture {
 		sources = append(sources, input(path, true))
 	}
 	sort.Slice(sources, func(i, j int) bool { return sources[i].Path < sources[j].Path })
-	before := unslopCapturedInputs{Source: unslopCaptureSource, Merge: unslopCaptureSource, Tree: unslopCaptureTree, Namespace: unslopCaptureRoot, NamespaceIdentity: softwareIdentity{"v", "synthetic-new-directory", "created"}, ConfigurationSHA: digest([]byte("synthetic-config")), ToolchainSHA: digest([]byte("synthetic-toolchain")), LockSHA: digest([]byte("synthetic-lock")), Sources: sources, Dependencies: []unslopCapturedInput{input("vendor/example-1.0.0/src/lib.rs", false)}, Configuration: []unslopCapturedInput{input("cargo-home/config.toml", false)}}
+	before := unslopCapturedInputs{Source: unslopCaptureSource, Merge: unslopCaptureSource, Tree: unslopCaptureTree, Namespace: unslopCaptureRoot, NamespaceIdentity: softwareIdentity{"v", "synthetic-new-directory", "created"}, ConfigurationSHA: digest([]byte("synthetic-config")), ToolchainSHA: digest([]byte("synthetic-toolchain")), LockSHA: input("Cargo.lock", true).SHA, Sources: sources, Dependencies: []unslopCapturedInput{input("vendor/example-1.0.0/src/lib.rs", false)}, Configuration: []unslopCapturedInput{input("cargo-home/config.toml", false)}}
 	encoded, _ := json.Marshal(before)
 	var after unslopCapturedInputs
 	_ = json.Unmarshal(encoded, &after)

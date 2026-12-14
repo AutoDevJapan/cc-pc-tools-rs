@@ -78,6 +78,22 @@ func normalUnslopProducerFactory() *unslopProducerFactory {
 	return &unslopProducerFactory{}
 }
 
+// Keep the public classification fixed while making the cleanup report available.
+type unslopFactoryCheckError struct {
+	reason error
+	cause  error
+}
+
+func (e *unslopFactoryCheckError) Error() string { return e.reason.Error() }
+
+func (e *unslopFactoryCheckError) Unwrap() []error { return []error{e.reason, e.cause} }
+
+type unslopPrelaunchCheckError struct{ cause error }
+
+func (e *unslopPrelaunchCheckError) Error() string { return errUnslopFactoryLaunch.Error() }
+
+func (e *unslopPrelaunchCheckError) Unwrap() error { return e.cause }
+
 func observeUnslopExecution(ctx context.Context, lease unslopProducerFactoryLease, purpose unslopToolchainPurpose, inputs unslopCapturedInputs, roots rustToolchainRoots) (unslopExecutionObservation, error) {
 	if err := ctx.Err(); err != nil {
 		return unslopExecutionObservation{}, err
@@ -91,12 +107,14 @@ func observeUnslopExecution(ctx context.Context, lease unslopProducerFactoryLeas
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return unslopExecutionObservation{}, err
 		}
-		for _, reason := range []error{errUnslopFactoryToolchain, errUnslopFactoryWindowsLink, errUnslopFactoryLaunch} {
-			if errors.Is(err, reason) {
-				return unslopExecutionObservation{}, reason
+		reason := errUnslopFactoryInputs
+		for _, candidate := range []error{errUnslopFactoryToolchain, errUnslopFactoryWindowsLink, errUnslopFactoryLaunch} {
+			if errors.Is(err, candidate) {
+				reason = candidate
+				break
 			}
 		}
-		return unslopExecutionObservation{}, errUnslopFactoryInputs
+		return unslopExecutionObservation{}, &unslopFactoryCheckError{reason: reason, cause: err}
 	}
 	if !roots.matches(held.rust.Alias) || held.rust.Recheck == nil {
 		return unslopExecutionObservation{}, errUnslopFactoryToolchain
@@ -109,7 +127,7 @@ func observeUnslopExecution(ctx context.Context, lease unslopProducerFactoryLeas
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return unslopExecutionObservation{}, err
 		}
-		return unslopExecutionObservation{}, errUnslopFactoryToolchain
+		return unslopExecutionObservation{}, &unslopFactoryCheckError{reason: errUnslopFactoryToolchain, cause: err}
 	}
 	rust, valid := bindUnslopRustToolchain(purpose, held.rust, roots)
 	if !valid || !rustToolchainSHA(held.toolchainSHA) || held.toolchainSHA != inputs.ToolchainSHA {
@@ -159,7 +177,10 @@ func openUnslopFactorySession(ctx context.Context, purpose unslopToolchainPurpos
 	session.expected = expected
 	session.start = func(ctx context.Context, wanted askProducerExpected, hold func(context.Context, askNativeProcess, askProducerReady) bool) (askProducerWorkerResult, error) {
 		current, err := observeUnslopExecution(ctx, lease, purpose, inputs, roots)
-		if err != nil || current != initial || wanted != expected || ctx.Err() != nil {
+		if err != nil {
+			return askProducerWorkerResult{}, &unslopPrelaunchCheckError{cause: err}
+		}
+		if current != initial || wanted != expected || ctx.Err() != nil {
 			return askProducerWorkerResult{}, errUnslopFactoryLaunch
 		}
 		return lease.Start(ctx, launch, func(ctx context.Context, actual unslopWorkerLaunch, root askNativeProcess, ready askProducerReady) bool {
@@ -231,8 +252,32 @@ func captureUnslopWithFactory(ctx context.Context, factory unslopProducerFactory
 		},
 	}
 	result := captureUnslopRelease(ctx, access)
+	if session != nil && session.run != nil {
+		observeUnslopPrelaunchFailure(&result, session.run)
+	}
 	if result.Reason == "missing_producer_provenance" && stopped != nil {
 		result.Reason = stopped.Error()
 	}
 	return result
+}
+
+func observeUnslopPrelaunchFailure(result *unslopCaptureResult, run *unslopProducerRun) {
+	// Input Close already waits for the supervisor. Read its result only if
+	// it finished, including when Build returned early on outer cancellation.
+	select {
+	case <-run.done:
+	default:
+		return
+	}
+	var check *unslopPrelaunchCheckError
+	if !errors.As(run.err, &check) {
+		return
+	}
+	report := softwareCleanupFacts(check)
+	result.Cleanup.PrelaunchCleanupAttempted = report.Attempted
+	result.Cleanup.PrelaunchCleanupUnconfirmed = report.Failed
+	result.Cleanup.PrelaunchCleanupFailed = report.Failed > 0 || errors.Is(check, errSoftwareCleanupUnconfirmed)
+	// Cancellation returned by the check adds a fact without reclassifying
+	// the capture. The outer context is classified by the capture controller.
+	result.Cancelled = result.Cancelled || errors.Is(check, context.Canceled) || errors.Is(check, context.DeadlineExceeded)
 }

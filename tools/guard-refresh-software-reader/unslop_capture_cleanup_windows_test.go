@@ -14,12 +14,15 @@ import (
 const captureCleanupPrivateDetail = "synthetic-private-path-and-token"
 
 type captureCleanupTestFacts struct {
-	BeginCleanupAttempted   int  `json:"begin_cleanup_attempted"`
-	BeginCleanupUnconfirmed int  `json:"begin_cleanup_unconfirmed"`
-	BeginCleanupFailed      bool `json:"begin_cleanup_failed"`
-	PendingAbortFailed      bool `json:"pending_abort_failed"`
-	PendingCloseFailed      bool `json:"pending_close_failed"`
-	InputCloseFailed        bool `json:"input_close_failed"`
+	BeginCleanupAttempted       int  `json:"begin_cleanup_attempted"`
+	BeginCleanupUnconfirmed     int  `json:"begin_cleanup_unconfirmed"`
+	BeginCleanupFailed          bool `json:"begin_cleanup_failed"`
+	PrelaunchCleanupAttempted   int  `json:"prelaunch_cleanup_attempted"`
+	PrelaunchCleanupUnconfirmed int  `json:"prelaunch_cleanup_unconfirmed"`
+	PrelaunchCleanupFailed      bool `json:"prelaunch_cleanup_failed"`
+	PendingAbortFailed          bool `json:"pending_abort_failed"`
+	PendingCloseFailed          bool `json:"pending_close_failed"`
+	InputCloseFailed            bool `json:"input_close_failed"`
 }
 
 type captureCleanupTestResult struct {

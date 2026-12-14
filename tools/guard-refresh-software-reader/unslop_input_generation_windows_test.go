@@ -43,10 +43,14 @@ func currentCaptureInputFixture(legacy unslopCapturedInputs) unslopCapturedInput
 	current.Namespace = unslopSourceRoot + "/target/unslop-captured-release-1bd3b151dad2"
 	current.Sources = make([]unslopCapturedInput, 0, len(pins))
 	for _, pin := range pins {
-		current.Sources = append(current.Sources, unslopCapturedInput{
+		observed := unslopCapturedInput{
 			Path: pin.path, Blob: pin.blob, SHA: digest([]byte("fixture " + pin.path + " " + pin.blob)),
 			Identity: softwareIdentity{Volume: "fixture-source-volume", FileID: pin.path, Created: "fixture"},
-		})
+		}
+		current.Sources = append(current.Sources, observed)
+		if observed.Path == "Cargo.lock" {
+			current.LockSHA = observed.SHA
+		}
 	}
 	return current
 }
@@ -83,6 +87,10 @@ func TestUnslopFactoryDistinguishesFixedSourceGenerations(t *testing.T) {
 		currentByPath[input.Path] = input
 	}
 	samePaths, changedLock := copyUnslopCapturedInputs(legacy), copyUnslopCapturedInputs(legacy)
+	samePaths.LockSHA, changedLock.LockSHA = current.LockSHA, current.LockSHA
+	unrelatedLockSHA := copyUnslopCapturedInputs(legacy)
+	unrelatedLockSHA.LockSHA = current.LockSHA
+	changedHeldLockSHA := copyUnslopCapturedInputs(legacy)
 	for i, input := range legacy.Sources {
 		replacement, ok := currentByPath[input.Path]
 		if !ok || replacement.Blob == input.Blob {
@@ -91,13 +99,16 @@ func TestUnslopFactoryDistinguishesFixedSourceGenerations(t *testing.T) {
 		samePaths.Sources[i] = replacement
 		if input.Path == "Cargo.lock" {
 			changedLock.Sources[i] = replacement
+			changedHeldLockSHA.Sources[i].SHA = replacement.SHA
 		}
 	}
 
 	currentBlobsWithLegacyMetadata := copyUnslopCapturedInputs(legacy)
 	currentBlobsWithLegacyMetadata.Sources = current.Sources
+	currentBlobsWithLegacyMetadata.LockSHA = current.LockSHA
 	legacyBlobsWithCurrentMetadata := copyUnslopCapturedInputs(current)
 	legacyBlobsWithCurrentMetadata.Sources = legacy.Sources
+	legacyBlobsWithCurrentMetadata.LockSHA = legacy.LockSHA
 	legacyInCurrentNamespace := copyUnslopCapturedInputs(legacy)
 	legacyInCurrentNamespace.Namespace = current.Namespace
 
@@ -114,12 +125,14 @@ func TestUnslopFactoryDistinguishesFixedSourceGenerations(t *testing.T) {
 		{"legacy-ten-with-current-metadata", legacyBlobsWithCurrentMetadata, false, "capture_owner_inputs_unqualified", 0},
 		{"current-blobs-on-the-ten-legacy-paths", samePaths, false, "capture_owner_inputs_unqualified", 0},
 		{"one-current-blob-in-legacy-ten", changedLock, false, "capture_owner_inputs_unqualified", 0},
+		{"legacy-with-unrelated-lock-sha", unrelatedLockSHA, false, "capture_owner_inputs_unqualified", 0},
+		{"legacy-with-different-held-lock-digest", changedHeldLockSHA, false, "capture_owner_inputs_unqualified", 0},
 		{"legacy-ten-in-current-namespace", legacyInCurrentNamespace, false, "capture_owner_inputs_unqualified", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if manifest, ok := unslopCapturedManifest(tc.inputs); ok != tc.manifestOK ||
 				(ok && !unslopHex(manifest, 64)) || (!ok && manifest != "") {
-				t.Fatal("source manifest accepted the wrong generation")
+				t.Errorf("input manifest accepted=%t, want %t", ok, tc.manifestOK)
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()

@@ -145,10 +145,27 @@ jobs:
           CAPACITY_MANIFEST_SHA256: ${{ steps.capacity-manifest.outputs.digest }}
         run: |
           if ($env:ARTIFACT_ID -cnotmatch '^[1-9][0-9]{0,19}$' -or $env:CAPACITY_ARCHIVE_SHA256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Missing server artifact ID or digest' }
+          function Save-CapacityArtifact([string]$stage, [string]$resource, [string]$destination) {
+            $PSNativeCommandUseErrorActionPreference = $false
+            $stderr = "$destination.stderr"
+            for ($request = 1; $request -le 3; $request++) {
+              & gh api --method GET $resource > $destination 2> $stderr
+              $code = $LASTEXITCODE
+              if ($code -eq 0) { return }
+
+              $message = ([string](Get-Content -LiteralPath $stderr -Raw)).Trim()
+              $status = if ($message -cmatch '^gh: [^\r\n]+ \(HTTP ([0-9]{3})\)') { " HTTP $($Matches[1])" } else { '' }
+              if ($message -cne 'gh: Not Found (HTTP 404)' -or $request -eq 3) {
+                throw "Artifact $env:ARTIFACT_ID $stage request $request failed in run $env:GITHUB_RUN_ID (gh exit $code$status)"
+              }
+              Write-Host "Artifact $env:ARTIFACT_ID $stage returned HTTP 404 in run $env:GITHUB_RUN_ID on request $request, retrying in ${request}s"
+              Start-Sleep -Seconds $request
+            }
+          }
           $endpoint = "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$env:ARTIFACT_ID"
-          $body = & gh api --method GET $endpoint
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $artifact = ($body -join [char]10) | ConvertFrom-Json
+          $metadata = Join-Path $env:RUNNER_TEMP 'shared-todo-capacity/windows-capacity-artifact.json'
+          Save-CapacityArtifact 'metadata' $endpoint $metadata
+          $artifact = Get-Content -LiteralPath $metadata -Raw -Encoding UTF8 | ConvertFrom-Json
           $expectedName = "shared-todo-capacity-windows-$env:CI_SOURCE_SHA-$env:GITHUB_RUN_ATTEMPT"
           if ([string]$artifact.id -cne $env:ARTIFACT_ID -or $artifact.name -cne $expectedName -or
               $artifact.expired -ne $false -or $artifact.digest -cne "sha256:$env:CAPACITY_ARCHIVE_SHA256" -or
@@ -159,8 +176,7 @@ jobs:
             throw 'Retained artifact metadata differs from the trusted Windows run'
           }
           $zip = Join-Path $env:RUNNER_TEMP 'shared-todo-capacity/windows-capacity-artifact.zip'
-          & gh api --method GET "$endpoint/zip" > $zip
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Save-CapacityArtifact 'zip' "$endpoint/zip" $zip
           go run ./internal/capacityartifacts verify
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $receipt = [ordered]@{

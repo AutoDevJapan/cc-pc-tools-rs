@@ -255,14 +255,17 @@ fn wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     path.as_os_str().encode_wide().chain(Some(0)).collect()
 }
+pub(crate) fn todo_store_error(error: cc_job_policy::todo_store::Error) -> Error {
+    match error {
+        cc_job_policy::todo_store::Error::TooLarge => Error("todo_store_too_large: limit 64 MiB"),
+        cc_job_policy::todo_store::Error::InvalidJson(_) => Error("todo_store_invalid_json"),
+        cc_job_policy::todo_store::Error::Io(e) => e.into(),
+        cc_job_policy::todo_store::Error::History(_) => Error("todo_store_archive_failed"),
+    }
+}
 pub fn write_json(path: &Path, v: &Value, indent: usize) -> Result<()> {
-    if path.file_name().is_some_and(|n| n == "todo.json")
-        && cc_job_policy::todo_remote::enabled(path).map_err(|_| Error("TodoRemoteError"))?
-    {
-        return cc_job_policy::todo_store::write(path, v).map_err(|e| match e {
-            cc_job_policy::todo_store::Error::Io(e) => Error::from(e),
-            _ => Error("TodoRemoteError"),
-        });
+    if path.file_name().is_some_and(|n| n == "todo.json") {
+        return cc_job_policy::todo_store::write(path, v).map_err(todo_store_error);
     }
     backup(path)?;
     let temp = path.with_file_name(format!(

@@ -1,8 +1,10 @@
 //! Immutable note history segments. Listing and scheduling never hydrate them.
 //! Callers hold the ordinary ToDo lock when archiving and saving the snapshot.
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -282,49 +284,181 @@ fn publish(store: &Path, folder: &Path, path: &Path, bytes: &[u8]) -> Result<()>
         .map_err(fail)?;
     Ok(())
 }
-/// Preview by default. Applying changes only the selected item's note history
-/// and its immutable references. Persist the returned DB under the same lock.
-pub fn archive(store: &Path, db: &mut Value, id: i64, apply: bool) -> Result<Value> {
-    let item = db["items"]
-        .as_array()
-        .and_then(|items| items.iter().find(|i| i["id"] == id))
-        .ok_or_else(|| fail("item not found"))?;
+pub(crate) fn read_previous(store: &Path) -> Result<Vec<u8>> {
+    match crate::todo_store::read_bytes(store) {
+        Ok(bytes) => Ok(bytes),
+        Err(crate::todo_store::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(Vec::new())
+        }
+        Err(e) => Err(fail(e)),
+    }
+}
+
+#[derive(Deserialize)]
+struct PreviousSnapshot<'a> {
+    #[serde(borrow)]
+    items: Option<Vec<&'a RawValue>>,
+}
+
+#[derive(Deserialize)]
+struct PreviousRow<'a> {
+    id: Option<i64>,
+    #[serde(borrow)]
+    note_history: Option<&'a RawValue>,
+}
+
+pub(crate) struct PreviousHistories<'a>(BTreeMap<i64, Option<&'a RawValue>>);
+
+impl<'a> PreviousHistories<'a> {
+    pub(crate) fn parse(bytes: &'a [u8]) -> Result<Self> {
+        let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+        let mut histories = BTreeMap::new();
+        if !bytes.is_empty() {
+            let snapshot: PreviousSnapshot<'_> = serde_json::from_slice(bytes).map_err(fail)?;
+            for row in snapshot.items.into_iter().flatten() {
+                if let Ok(PreviousRow {
+                    id: Some(id),
+                    note_history: Some(history),
+                }) = serde_json::from_str(row.get())
+                {
+                    histories
+                        .entry(id)
+                        .and_modify(|value| *value = None)
+                        .or_insert(Some(history));
+                }
+            }
+        }
+        Ok(Self(histories))
+    }
+
+    fn entries(&self, id: i64) -> Result<Vec<&'a RawValue>> {
+        match self.0.get(&id) {
+            None => Ok(Vec::new()),
+            Some(Some(raw)) => serde_json::from_str(raw.get()).map_err(fail),
+            Some(None) => Err(fail("ambiguous prior item history")),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ArchiveEntry<'a> {
+    Original(&'a RawValue),
+    New(&'a Value),
+}
+
+#[derive(Serialize)]
+struct Segment<'a> {
+    domain: &'static str,
+    todo_id: i64,
+    entries: Vec<ArchiveEntry<'a>>,
+}
+
+fn archive_bytes(id: i64, entries: &[Value], previous: &PreviousHistories<'_>) -> Result<Vec<u8>> {
+    let prior = previous.entries(id)?;
+    let mut archive = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        // The bridge can preserve raw values in place. A moved value needs the
+        // original token here, before the bridge sees only an archive reference.
+        if let Some(raw) = prior.get(index)
+            && serde_json::from_str::<Value>(raw.get()).map_err(fail)? == *entry
+        {
+            archive.push(ArchiveEntry::Original(raw));
+        } else {
+            archive.push(ArchiveEntry::New(entry));
+        }
+    }
+    serde_json::to_vec(&Segment {
+        domain: DOMAIN,
+        todo_id: id,
+        entries: archive,
+    })
+    .map_err(fail)
+}
+
+/// A pure plan: no file or live snapshot changes until publication succeeds.
+pub(crate) struct PendingArchive {
+    pub(crate) item: Value,
+    entry: Value,
+    bytes: Vec<u8>,
+}
+impl PendingArchive {
+    pub(crate) fn publish(&self, store: &Path) -> Result<()> {
+        let folder = root(store)?;
+        let file = self.entry["file"].as_str().unwrap();
+        publish(store, &folder, &folder.join(file), &self.bytes)?;
+        // Validate by independent read before any canonical reference is committed.
+        let document: Value = serde_json::from_slice(&self.bytes).map_err(fail)?;
+        if Value::Array(read_segment(store, &self.item, &self.entry)?) != document["entries"] {
+            return Err(fail("archive roundtrip differs"));
+        }
+        Ok(())
+    }
+}
+pub(crate) fn prepare(
+    store: &Path,
+    item: &Value,
+    previous: &PreviousHistories<'_>,
+) -> Result<Option<PendingArchive>> {
+    let id = item["id"]
+        .as_i64()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| fail("invalid item id"))?;
     let entries = inline(item)?;
-    let existing_count = archived_count(item)?;
-    let mut result = json!({"id":id,"apply":apply,"saved":false,"inline_entries":entries.len(),"archived_entries":existing_count});
+    archived_count(item)?;
     if entries.is_empty() {
-        return Ok(result);
+        return Ok(None);
     }
     // Validate old references before adding another segment; never hide corruption.
     for r in refs(item)? {
         read_segment(store, item, r)?;
     }
-    let bytes = serde_json::to_vec(&json!({"domain":DOMAIN,"todo_id":id,"entries":entries}))
-        .map_err(fail)?;
+    let bytes = archive_bytes(id, entries, previous)?;
     crate::todo_store::check_size(bytes.len()).map_err(fail)?;
     let hash = sha(&bytes);
     let file = format!("{id}-{hash}.json");
     let entry = json!({"domain":DOMAIN,"todo_id":id,"file":file,"sha256":hash,"bytes":bytes.len(),"entries":entries.len()});
-    result["archive"] = entry.clone();
+    let mut previous = refs(item)?.to_vec();
+    previous.push(entry.clone());
+    let mut compacted = item.clone();
+    compacted[FIELD] = Value::Array(previous);
+    compacted["note_history"] = json!([]);
+    Ok(Some(PendingArchive {
+        item: compacted,
+        entry,
+        bytes,
+    }))
+}
+/// Preview by default. Applying changes only the selected item's note history
+/// and its immutable references. Persist the returned DB under the same lock.
+pub fn archive(store: &Path, db: &mut Value, id: i64, apply: bool) -> Result<Value> {
+    let items = db["items"]
+        .as_array()
+        .ok_or_else(|| fail("invalid items"))?;
+    let matches: Vec<_> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i["id"] == id)
+        .collect();
+    let [(index, item)] = matches.as_slice() else {
+        return Err(fail("item missing or ambiguous"));
+    };
+    let index = *index;
+    let mut result = json!({"id":id,"apply":apply,"saved":false,"inline_entries":inline(item)?.len(),"archived_entries":archived_count(item)?});
+    if inline(item)?.is_empty() {
+        return Ok(result);
+    }
+    let raw = read_previous(store)?;
+    let previous = PreviousHistories::parse(&raw)?;
+    let Some(pending) = prepare(store, item, &previous)? else {
+        return Ok(result);
+    };
+    result["archive"] = pending.entry.clone();
     if !apply {
         return Ok(result);
     }
-    let folder = root(store)?;
-    publish(store, &folder, &folder.join(&file), &bytes)?;
-    // Independently reread the immutable file before the original history is removed.
-    if read_segment(store, item, &entry)? != entries {
-        return Err(fail("archive roundtrip differs"));
-    }
-    let item = db["items"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|i| i["id"] == id)
-        .unwrap();
-    let mut previous = refs(item)?.to_vec();
-    previous.push(entry);
-    item[FIELD] = Value::Array(previous);
-    item["note_history"] = json!([]);
+    pending.publish(store)?;
+    db["items"][index] = pending.item;
     result["saved"] = json!(true);
     Ok(result)
 }

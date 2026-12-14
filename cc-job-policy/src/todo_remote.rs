@@ -460,24 +460,31 @@ impl Drop for Guard {
     }
 }
 
-/// Returns true after a confirmed remote commit. A deferred cache refresh is
-/// recorded by the bridge and never turns that confirmed domain result into failure.
-/// A configured remote store without its live guard is always an error.
-pub fn commit(path: &Path, bytes: &[u8]) -> io::Result<bool> {
+fn writer(path: &Path) -> io::Result<Option<Shared>> {
     if !is_store(path) {
-        return Ok(false);
+        return Ok(None);
     }
     let active = sessions()
         .lock()
         .map_err(|_| error("todo_remote_registry_poisoned"))?
         .get(&key(path)?)
         .cloned();
-    let Some(active) = active else {
-        return if enabled(path)? {
-            Err(error("todo_remote_guard_required"))
-        } else {
-            Ok(false)
-        };
+    if active.is_none() && enabled(path)? {
+        return Err(error("todo_remote_guard_required"));
+    }
+    Ok(active)
+}
+
+pub(crate) fn require_guard_for_archive(path: &Path) -> io::Result<()> {
+    writer(path).map(|_| ())
+}
+
+/// Returns true after a confirmed remote commit. A deferred cache refresh is
+/// recorded by the bridge and never turns that confirmed domain result into failure.
+/// A configured remote store without its live guard is always an error.
+pub fn commit(path: &Path, bytes: &[u8]) -> io::Result<bool> {
+    let Some(active) = writer(path)? else {
+        return Ok(false);
     };
     let mut bridge = active
         .lock()

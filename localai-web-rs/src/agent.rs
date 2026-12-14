@@ -89,7 +89,7 @@ fn todo_store_fault(error: cc_todo::StoreError) -> Fault {
             "共有ToDoが読取・保存の上限64MiB（67,108,864 bytes）を超えています。",
         ),
         cc_todo::StoreError::InvalidJson(_) => todo_invalid(),
-        cc_todo::StoreError::Io(_) => io_fault(),
+        cc_todo::StoreError::Io(_) | cc_todo::StoreError::History(_) => io_fault(),
     }
 }
 fn todo_write_fault(error: String) -> Fault {

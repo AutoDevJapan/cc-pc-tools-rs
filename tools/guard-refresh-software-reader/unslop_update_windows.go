@@ -305,13 +305,25 @@ type unslopPendingCapture interface {
 	Close() error
 }
 
+// These facts supplement the existing reason without exposing resource details.
+type unslopCaptureCleanupFacts struct {
+	BeginCleanupAttempted   int  `json:"begin_cleanup_attempted"`
+	BeginCleanupUnconfirmed int  `json:"begin_cleanup_unconfirmed"`
+	BeginCleanupFailed      bool `json:"begin_cleanup_failed"`
+	PendingAbortFailed      bool `json:"pending_abort_failed"`
+	PendingCloseFailed      bool `json:"pending_close_failed"`
+	InputCloseFailed        bool `json:"input_close_failed"`
+}
+
 type unslopCaptureResult struct {
-	Qualified         bool                  `json:"qualified"`
-	Reason            string                `json:"reason"`
-	Receipt           *unslopCaptureReceipt `json:"receipt,omitempty"`
-	DataAccessGranted bool                  `json:"data_access_granted"`
-	UpdatePerformed   bool                  `json:"update_performed"`
-	ReceiptPublished  bool                  `json:"receipt_published"`
+	Qualified         bool                      `json:"qualified"`
+	Reason            string                    `json:"reason"`
+	Receipt           *unslopCaptureReceipt     `json:"receipt,omitempty"`
+	DataAccessGranted bool                      `json:"data_access_granted"`
+	UpdatePerformed   bool                      `json:"update_performed"`
+	ReceiptPublished  bool                      `json:"receipt_published"`
+	Cancelled         bool                      `json:"cancelled,omitempty"`
+	Cleanup           unslopCaptureCleanupFacts `json:"cleanup,omitzero"`
 }
 
 func unslopCaptureCommand() []string {
@@ -320,9 +332,14 @@ func unslopCaptureCommand() []string {
 }
 
 func captureUnslopRelease(ctx context.Context, access unslopCaptureAccess) (result unslopCaptureResult) {
+	observeCancellation := func(err error) bool {
+		result.Cancelled = result.Cancelled || ctx.Err() != nil ||
+			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+		return result.Cancelled
+	}
+	defer observeCancellation(nil)
 	markCancelled := func(err error) bool {
-		if result.Reason != "unslop_cancelled" && ctx.Err() == nil &&
-			!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		if !observeCancellation(err) {
 			return false
 		}
 		result.Reason = "unslop_cancelled"
@@ -336,12 +353,25 @@ func captureUnslopRelease(ctx context.Context, access unslopCaptureAccess) (resu
 		return
 	}
 	session, err := access.begin(ctx)
+	beginCleanup := softwareCleanupFacts(err)
+	result.Cleanup.BeginCleanupAttempted = beginCleanup.Attempted
+	result.Cleanup.BeginCleanupUnconfirmed = beginCleanup.Failed
+	result.Cleanup.BeginCleanupFailed = beginCleanup.Failed > 0 || errors.Is(err, errSoftwareCleanupUnconfirmed)
 	closed := false
+	closeInputs := func() bool {
+		closed = true
+		if session.Close() == nil {
+			return true
+		}
+		result.Cleanup.InputCloseFailed = true
+		result.Qualified = false
+		result.Receipt = nil
+		result.Reason = "capture_cleanup_failed_preserved"
+		return false
+	}
 	defer func() {
-		if session != nil && !closed && session.Close() != nil {
-			result.Qualified = false
-			result.Receipt = nil
-			result.Reason = "capture_cleanup_failed_preserved"
+		if session != nil && !closed {
+			closeInputs()
 		}
 	}()
 	if markCancelled(err) || err != nil || session == nil {
@@ -396,9 +426,11 @@ func captureUnslopRelease(ctx context.Context, access unslopCaptureAccess) (resu
 		}
 		result.ReceiptPublished = pending.Published()
 		if !result.ReceiptPublished && pending.Abort() != nil {
+			result.Cleanup.PendingAbortFailed = true
 			result.Reason = "capture_pending_preserved"
 		}
 		if pending.Close() != nil {
+			result.Cleanup.PendingCloseFailed = true
 			result.Qualified = false
 			result.Receipt = nil
 			result.Reason = "capture_export_close_failed"
@@ -450,9 +482,7 @@ func captureUnslopRelease(ctx context.Context, access unslopCaptureAccess) (resu
 	if markCancelled(nil) || !pinned || callbacks != 1 || pending == nil {
 		return
 	}
-	closed = true
-	if session.Close() != nil {
-		result.Reason = "capture_cleanup_failed_preserved"
+	if !closeInputs() {
 		return
 	}
 	if markCancelled(nil) {
@@ -471,7 +501,8 @@ func captureUnslopRelease(ctx context.Context, access unslopCaptureAccess) (resu
 	err = pending.Commit(ctx)
 	published := pending.Published()
 	// Preserve the publication outcome if Commit reached it before cancellation.
-	if !published && markCancelled(err) {
+	if observeCancellation(err) && !published {
+		result.Reason = "unslop_cancelled"
 		return
 	}
 	if err != nil || !published {

@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"debug/buildinfo"
 	"encoding/hex"
@@ -15,6 +16,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -162,6 +164,11 @@ func observeInstalledGuard() softwareObservation {
 }
 
 func run(args []string, out io.Writer, observe func() softwareObservation, operations ...updateOperations) int {
+	if len(args) > 0 && args[0] == "--capture-unslop-release" {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer cancel()
+		return runUnslopPurpose(ctx, args, out, unslopPurposeRuntime{captureFactory: normalUnslopProducerFactory()})
+	}
 	if len(args) > 0 && args[0] == dsRunnerWorkerFlag {
 		return runDSRunnerMaintenanceWorker(args, out)
 	}

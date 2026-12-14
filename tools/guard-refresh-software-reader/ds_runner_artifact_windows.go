@@ -21,17 +21,10 @@ import (
 const dsRunnerSource = "ea56c94fc2820dc349316d15bea38b7f1ae85595"
 const dsRunnerSourceTree = "f9c9fce316d22f86517b7d766b7056ea0516fa29"
 const dsRunnerModuleTree = "d0d012463d11faec2b57efffc80e8c13366dd3fd"
-// The reviewed main commit that the producer revision of a capture must descend
-// from. The producer files are checked at the producer revision itself (see
-// dsRunnerProducerFiles), not at this base. The workflow and README pins name the
-// seven-day retention text, which lands after this base, so the producer revision
-// of a capture is a main commit that contains that change. The compare answer is
-// read whole. Its size depends on how much content changed between the base and
-// the producer revision, not on the number of commits (measurements: 38 commits and
-// about 1.08 MB, then 18 commits and 423,765 bytes for the producer revision of
-// generation 3), and the limit is 2 MiB, so move the base forward in a reviewed
-// change before the answer nears the limit.
-const dsRunnerApprovedProducer = "95c1004e0017cb9d8d3b16f93daa72706eaccca1"
+// The producer revision must be this fixed main commit or its descendant.
+// Check the five producer blobs at the capture's producer revision. Update the
+// base through review before a full comparison approaches the 2 MiB limit.
+const dsRunnerApprovedProducer = "ce05531d712ed2c464760f78d93985db58a36d17"
 const dsRunnerWorkflow = ".github/workflows/task-runner-capture.yml"
 const dsRunnerModule = "github.com/AutoDevJapan/cc-pc-tools-rs/unattended-runner"
 var errDSRunnerEvidence = errors.New("ds_runner_capture_unqualified")
@@ -40,19 +33,10 @@ var errDSRunnerCleanup = errors.New("ds_runner_cleanup_failed")
 // Capture generations. A generation is one formal capture of the fixed runner source.
 // Its hosted artifact has a fixed retention, so a generation is admitted for a limited time.
 // Generation 1 expired at 2026-11-17T00:12:39Z and generation 2 at 2026-11-18T03:16:58Z.
-// Both are retired: their tuples stay below as a record only, and every consumer rejects
-// them. Generation 3 is the capture admitted now; the next capture becomes generation 4.
-// The artifact of generation 3 is retained until 2026-11-27T03:34:21Z. After that every
-// maintenance command fails closed until the reviewed pins of generation 4 replace it.
-// Its producer revision descends from the approved producer, so a run passes the producer
-// comparison and, while the other checks agree, reaches the run's artifact list: GitHub
-// drops an expired artifact from that list, so the reason is then ds_runner_artifacts_absent,
-// and a list that still shows it as expired gives ds_runner_artifacts_expired. A run without
-// the owner credential, or whose owner check fails, stops earlier. Generation 2 stopped at the
-// producer comparison instead (ds_runner_producer_compare_mismatch, before any request about
-// the run or its artifacts): its producer revision is an ancestor of the approved producer,
-// and any capture whose producer revision is neither ahead of nor identical to the approved
-// producer stops there.
+// Their retired tuples remain below. Generation 3 remains the compiled tuple.
+// Its artifact expired on 2026-11-27T03:34:21Z, and its producer revision has
+// no common ancestor with this comparison base. The next admitted tuple must
+// come from a new capture with verified evidence.
 // These are expected capture bytes, not an issuer or an installed grant.
 // The authenticated/cryptographic constructor still verifies all material.
 // No CLI/JSON/env can replace this tuple or select another receipt.

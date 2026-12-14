@@ -100,26 +100,14 @@ func archiveBrowserItem(tx *bolt.Tx, item rawItem) (rawItem, bool, error) {
 		(json.Unmarshal(raw, &refs) != nil || refs == nil) {
 		return rawItem{}, false, invalid("invalid_history_archive")
 	}
-	for _, ref := range refs {
-		metadata, err := object(ref)
-		if err != nil {
-			return rawItem{}, false, invalid("invalid_history_archive")
+	if err := assetio.VerifyHistoryReferences(item.id, refs, func(sha string) ([]byte, error) {
+		asset := tx.Bucket(bBlobs).Get([]byte(sha))
+		if asset == nil {
+			return nil, invalid("history_asset_missing")
 		}
-		var sum string
-		var size int64
-		if json.Unmarshal(metadata["sha256"], &sum) != nil || json.Unmarshal(metadata["bytes"], &size) != nil {
-			return rawItem{}, false, invalid("invalid_history_archive")
-		}
-		_, err = assetio.ReadHistoryAsset(item.raw, sum, size, func() ([]byte, error) {
-			asset := tx.Bucket(bBlobs).Get([]byte(sum))
-			if asset == nil {
-				return nil, invalid("history_asset_missing")
-			}
-			return asset, nil
-		})
-		if err != nil {
-			return rawItem{}, false, invalid("invalid_history_archive")
-		}
+		return asset, nil
+	}); err != nil {
+		return rawItem{}, false, invalid("invalid_history_archive")
 	}
 
 	id := strconv.FormatInt(item.id, 10)
@@ -143,8 +131,21 @@ func archiveBrowserItem(tx *bolt.Tx, item rawItem) (rawItem, bool, error) {
 	fields["note_history_archives"] = encodeArray(append(refs, reference))
 	fields["note_history"] = json.RawMessage("[]")
 	compacted := encodeObject(fields)
+	// A compact row can grow even when the one-space PC form shrinks.
+	// A raw reduction already helps one of the enforced limits. Otherwise
+	// check both formatted sizes with the same counter used at commit.
 	if len(compacted) >= len(item.raw) {
-		return item, false, nil
+		before, err := measureJSON(item.raw, 2)
+		if err != nil {
+			return rawItem{}, false, err
+		}
+		after, err := measureJSON(compacted, 2)
+		if err != nil {
+			return rawItem{}, false, err
+		}
+		if after.Compact >= before.Compact && after.Pretty >= before.Pretty {
+			return item, false, nil
+		}
 	}
 	_, err = putAsset(tx, Asset{
 		SHA256: sum, OriginalPath: "note-history-v1/" + file, Kind: "note-history", Bytes: segment,

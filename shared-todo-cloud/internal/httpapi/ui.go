@@ -311,7 +311,9 @@ func (s *Server) saveTask(w http.ResponseWriter, r *http.Request) {
 }
 func itemFingerprint(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
 
-var draftPage = template.Must(template.New("draft").Parse(`<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>入力内容 · 共有ToDo</title><link rel="stylesheet" href="/assets/app.css"></head><body><main class="history-page"><p class="error">{{.Message}}</p><a href="/?task={{.ID}}">最新のタスクを開く</a><h1>入力した内容</h1><label>タスク名<input readonly value="{{.Title}}"></label><label>説明・作業メモ<textarea readonly rows="16">{{.Note}}</textarea></label><p>状態：{{.Status}} · 進捗：{{.Progress}}</p></main></body></html>`))
+// HTML consumes the first LF after an opening textarea tag.
+var draftPage = template.Must(template.New("draft").Parse(`<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>入力内容 · 共有ToDo</title><link rel="stylesheet" href="/assets/app.css"></head><body><main class="history-page"><p class="error">{{.Message}}</p><a href="/?task={{.ID}}">最新のタスクを開く</a><h1>入力した内容</h1><label>タスク名<input readonly value="{{.Title}}"></label><label>説明・作業メモ<textarea readonly rows="16">
+{{.Note}}</textarea></label><p>状態：{{.Status}} · 進捗：{{.Progress}}</p></main></body></html>`))
 
 func (s *Server) draftError(w http.ResponseWriter, r *http.Request, message string, status int) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

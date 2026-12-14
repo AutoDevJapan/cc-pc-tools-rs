@@ -146,6 +146,28 @@ func parseArchiveRef(id int64, raw []byte) (string, archiveRef, error) {
 	return file, archiveRef{id: id, sha: sha, bytes: size, entries: entries}, nil
 }
 
+// VerifyHistoryReferences checks every reference before fetching each immutable
+// segment once. Duplicate references must agree on the item, size and count.
+func VerifyHistoryReferences(id int64, refs []json.RawMessage, fetch func(string) ([]byte, error)) error {
+	archives := make(map[string]archiveRef, len(refs))
+	for _, raw := range refs {
+		_, archive, err := parseArchiveRef(id, raw)
+		if err != nil {
+			return err
+		}
+		if previous, ok := archives[archive.sha]; ok && previous != archive {
+			return ErrArchiveReference
+		}
+		archives[archive.sha] = archive
+	}
+	for _, archive := range archives {
+		if _, err := readVerifiedArchive(archive, func() ([]byte, error) { return fetch(archive.sha) }); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ReadHistoryAsset obtains only a segment listed by the pinned item. Existing
 // upload and download paths validate the same immutable archive contract.
 func ReadHistoryAsset(row []byte, sha string, size int64, fetch func() ([]byte, error)) ([]byte, error) {
@@ -162,22 +184,25 @@ func ReadHistoryAsset(row []byte, sha string, size int64, fetch func() ([]byte, 
 		if err != nil {
 			return nil, err
 		}
-		if archive.sha != sha || archive.bytes != size {
-			continue
+		if archive.sha == sha && archive.bytes == size {
+			return readVerifiedArchive(archive, fetch)
 		}
-		asset, err := fetch()
-		if err != nil {
-			return nil, err
-		}
-		if int64(len(asset)) != size || digest(asset) != sha {
-			return nil, ErrArchiveDigest
-		}
-		if err := validateArchive(asset, archive.id, archive.entries); err != nil {
-			return nil, err
-		}
-		return asset, nil
 	}
 	return nil, ErrArchiveReference
+}
+
+func readVerifiedArchive(archive archiveRef, fetch func() ([]byte, error)) ([]byte, error) {
+	asset, err := fetch()
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(asset)) != archive.bytes || digest(asset) != archive.sha {
+		return nil, ErrArchiveDigest
+	}
+	if err := validateArchive(asset, archive.id, archive.entries); err != nil {
+		return nil, err
+	}
+	return asset, nil
 }
 
 func validateArchive(raw []byte, id int64, entries uint64) error {

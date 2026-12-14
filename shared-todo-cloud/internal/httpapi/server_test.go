@@ -472,14 +472,14 @@ func TestBrowserCapacityRejectionRetainsDraftAndUnchangedLedger(t *testing.T) {
 		t.Fatal(err)
 	}
 	owner := authenticated(t, server)
-	draft := strings.Repeat("y", draftBytes)
+	draft := "\n\n" + strings.Repeat("y", draftBytes)
 	form := url.Values{
 		"csrf": {server.csrf(owner.Value)}, "request_id": {"oversize-draft"}, "revision": {fmt.Sprint(before.Revision)},
 		"id": {"1"}, "title": {"retained draft"}, "note": {draft}, "status": {"todo"},
 	}
 	response := perform(server, http.MethodPost, "/tasks", form.Encode(), "", owner, testOrigin)
 	body := response.Body.String()
-	if response.Code != http.StatusRequestEntityTooLarge || !strings.Contains(body, "retained draft") || !strings.Contains(body, draft) {
+	if response.Code != http.StatusRequestEntityTooLarge || !strings.Contains(body, "retained draft") || !strings.Contains(body, "<textarea readonly rows=\"16\">\n"+draft+"</textarea>") {
 		t.Fatal("an unsavable draft did not retain the edit")
 	}
 	after, err := ledger.Snapshot()

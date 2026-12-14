@@ -843,18 +843,32 @@ impl Console {
                 .filter(|id| *id > 0)
                 .ok_or_else(external)?,
         };
+        let done_note = v["note"].as_str().filter(|note| !note.is_empty());
         let readback = self.todos().and_then(|db| {
             db["items"]
                 .as_array()
                 .and_then(|items| items.iter().find(|i| i["id"] == item_id))
+                .filter(|item| {
+                    action != "done"
+                        || (item["status"] == "done"
+                            && item["progress"] == 100
+                            && done_note.is_none_or(|note| item["note"] == note))
+                })
                 .cloned()
                 .ok_or_else(external)
         });
         match readback {
             Ok(item) => Ok(json!({"item":item})),
-            // A successful add printed its confirmed ID. A lagging local
-            // cache must not turn that saved operation into a retryable error.
-            Err(_) if id.is_none() => Ok(json!({"item":{"id":item_id},"cache_refresh_pending":true})),
+            // A successful CLI operation is already saved. Report only the
+            // fields it confirmed while the local cache is still catching up.
+            Err(_) if id.is_none() || action == "done" => {
+                let mut item = json!({"id": item_id});
+                if action == "done" {
+                    item["status"] = json!("done");
+                    item["progress"] = json!(100);
+                }
+                Ok(json!({"item":item,"cache_refresh_pending":true}))
+            }
             Err(error) => Err(error),
         }
     }
@@ -4813,6 +4827,7 @@ mod tests {
         lose_receipt: Mutex<bool>,
         fail_todo: Mutex<bool>,
         stale_cache_after_add: Mutex<bool>,
+        stale_cache_after_done: Mutex<bool>,
         fail_receipt_metadata: Mutex<bool>,
         stall_allow: Mutex<bool>,
         admission_remaining: Mutex<Option<usize>>,
@@ -4991,6 +5006,9 @@ mod tests {
                 return Ok(format!("added {id}"));
             }
             let id = args[1].parse::<u64>().unwrap();
+            if args[0] == "done" && *self.stale_cache_after_done.lock().unwrap() {
+                return Ok(String::new());
+            }
             let item = db["items"]
                 .as_array_mut()
                 .unwrap()
@@ -5005,6 +5023,9 @@ mod tests {
             });
             if args[0] == "block" {
                 item["note"] = json!(args[2]);
+            }
+            if args[0] == "done" {
+                item["progress"] = json!(100);
             }
             if let Some(i) = args.iter().position(|s| s == "--note") {
                 item["note"] = json!(args[i + 1]);
@@ -5073,6 +5094,7 @@ mod tests {
                 lose_receipt: Mutex::new(false),
                 fail_todo: Mutex::new(false),
                 stale_cache_after_add: Mutex::new(false),
+                stale_cache_after_done: Mutex::new(false),
                 fail_receipt_metadata: Mutex::new(false),
                 stall_allow: Mutex::new(true),
                 admission_remaining: Mutex::new(None),
@@ -7771,6 +7793,50 @@ mod tests {
         assert_eq!(f.console.todos().unwrap(), before);
         assert_eq!(f.fake.calls.lock().unwrap().iter()
             .filter(|call| call.get(1).is_some_and(|operation| operation == "add")).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn console_done_reports_confirmed_completion_while_cache_is_stale() {
+        for status in ["todo", "done"] {
+            let f = Fixture::new();
+            let mut stale = f.console.todos().unwrap();
+            stale["items"][0]["status"] = json!(status);
+            stale["items"][0]["progress"] = json!(if status == "done" { 100 } else { 20 });
+            stale["items"][0]["note"] = json!("old note");
+            fs::write(f.console.paths.todo.join("todo.json"), stale.to_string()).unwrap();
+            *f.fake.stale_cache_after_done.lock().unwrap() = true;
+            let (code, result) = f
+                .http(
+                    Method::POST,
+                    "todo/done",
+                    r#"{"id":1,"note":"completed now"}"#,
+                )
+                .await;
+            assert_eq!(code, StatusCode::OK);
+            assert_eq!(
+                result["data"],
+                json!({"item":{"id":1,"status":"done","progress":100},"cache_refresh_pending":true})
+            );
+            assert_eq!(f.console.todos().unwrap(), stale);
+            let calls = f.fake.calls.lock().unwrap();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|call| call.get(1).is_some_and(|op| op == "done"))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn console_done_does_not_report_completion_if_the_command_fails() {
+        let f = Fixture::new();
+        *f.fake.fail_todo.lock().unwrap() = true;
+        let (code, result) = f.http(Method::POST, "todo/done", r#"{"id":1}"#).await;
+        assert_eq!(code, StatusCode::BAD_GATEWAY);
+        assert_eq!(result["ok"], false);
+        assert_eq!(f.console.todos().unwrap()["items"][0]["status"], "todo");
     }
 
     #[test]

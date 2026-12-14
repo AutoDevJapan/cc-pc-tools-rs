@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"sort"
 	"strconv"
 
@@ -21,7 +20,8 @@ type historyCandidate struct {
 // compactBrowserUpdate prepares the edit in the existing Cloud transaction.
 // Its blobs, references and receipt either commit together or all roll back.
 func compactBrowserUpdate(tx *bolt.Tx, items []rawItem, deletes []int64, meta []byte) ([]rawItem, error) {
-	if err := checkCandidateSize(tx, items, deletes, meta); !errors.Is(err, ErrDocumentTooLarge) {
+	size, err := candidateDocumentSize(tx, items, deletes, meta)
+	if err != nil || size.fits() {
 		return items, err
 	}
 	planned := make(map[int64]int, len(items))
@@ -64,50 +64,42 @@ func compactBrowserUpdate(tx *bolt.Tx, items []rawItem, deletes []int64, meta []
 	}
 	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].size > candidates[j].size })
 	for _, candidate := range candidates {
-		item, archived, err := archiveBrowserItem(tx, candidate.item)
+		item, nextSize, err := archiveBrowserItem(tx, candidate.item, size)
 		if err != nil {
 			return nil, err
 		}
-		if !archived {
+		if item == nil {
 			continue
 		}
 		if i, ok := planned[item.id]; ok {
-			items[i] = item
+			items[i] = *item
 		} else {
-			items = append(items, item)
+			items = append(items, *item)
 		}
-		if err := checkCandidateSize(tx, items, deletes, meta); !errors.Is(err, ErrDocumentTooLarge) {
-			return items, err
+		size = nextSize
+		if size.fits() {
+			return items, nil
 		}
 	}
 	return nil, ErrDocumentTooLarge
 }
 
-func archiveBrowserItem(tx *bolt.Tx, item rawItem) (rawItem, bool, error) {
+func archiveBrowserItem(tx *bolt.Tx, item rawItem, size documentSize) (*rawItem, documentSize, error) {
 	// Use the prospective row so an edit's prior current note is included.
 	fields, _, err := itemFields(item.raw)
 	if err != nil {
-		return rawItem{}, false, err
+		return nil, size, err
 	}
 	var entries, refs []json.RawMessage
 	if json.Unmarshal(fields["note_history"], &entries) != nil || entries == nil {
-		return rawItem{}, false, invalid("invalid_note_history")
+		return nil, size, invalid("invalid_note_history")
 	}
 	if len(entries) == 0 {
-		return item, false, nil
+		return nil, size, nil
 	}
 	if raw, ok := fields["note_history_archives"]; ok &&
 		(json.Unmarshal(raw, &refs) != nil || refs == nil) {
-		return rawItem{}, false, invalid("invalid_history_archive")
-	}
-	if err := assetio.VerifyHistoryReferences(item.id, refs, func(sha string) ([]byte, error) {
-		asset := tx.Bucket(bBlobs).Get([]byte(sha))
-		if asset == nil {
-			return nil, invalid("history_asset_missing")
-		}
-		return asset, nil
-	}); err != nil {
-		return rawItem{}, false, invalid("invalid_history_archive")
+		return nil, size, invalid("invalid_history_archive")
 	}
 
 	id := strconv.FormatInt(item.id, 10)
@@ -116,7 +108,7 @@ func archiveBrowserItem(tx *bolt.Tx, item rawItem) (rawItem, bool, error) {
 		"domain": quotedDomain, "todo_id": json.RawMessage(id), "entries": encodeArray(entries),
 	})
 	if len(segment) > MaxDocumentBytes {
-		return item, false, nil
+		return nil, size, nil
 	}
 	sha := sha256.Sum256(segment)
 	sum := hex.EncodeToString(sha[:])
@@ -126,32 +118,45 @@ func archiveBrowserItem(tx *bolt.Tx, item rawItem) (rawItem, bool, error) {
 		"bytes": len(segment), "entries": len(entries),
 	})
 	if err != nil {
-		return rawItem{}, false, err
+		return nil, size, err
 	}
 	fields["note_history_archives"] = encodeArray(append(refs, reference))
 	fields["note_history"] = json.RawMessage("[]")
 	compacted := encodeObject(fields)
-	// A compact row can grow even when the one-space PC form shrinks.
-	// A raw reduction already helps one of the enforced limits. Otherwise
-	// check both formatted sizes with the same counter used at commit.
-	if len(compacted) >= len(item.raw) {
-		before, err := measureJSON(item.raw, 2)
-		if err != nil {
-			return rawItem{}, false, err
+	before, err := measureJSON(item.raw, 2)
+	if err != nil {
+		return nil, size, err
+	}
+	after, err := measureJSON(compacted, 2)
+	if err != nil {
+		return nil, size, err
+	}
+	// A replacement keeps the same item count and root separators.
+	remaining, err := subtractSize(size, before)
+	if err != nil {
+		return nil, size, err
+	}
+	nextSize, err := sumSize(remaining, after)
+	if err != nil {
+		return nil, size, err
+	}
+	if !size.reducesOverflow(nextSize) {
+		return nil, size, nil
+	}
+	if err := assetio.VerifyHistoryReferences(item.id, refs, func(sha string) ([]byte, error) {
+		asset := tx.Bucket(bBlobs).Get([]byte(sha))
+		if asset == nil {
+			return nil, invalid("history_asset_missing")
 		}
-		after, err := measureJSON(compacted, 2)
-		if err != nil {
-			return rawItem{}, false, err
-		}
-		if after.Compact >= before.Compact && after.Pretty >= before.Pretty {
-			return item, false, nil
-		}
+		return asset, nil
+	}); err != nil {
+		return nil, size, invalid("invalid_history_archive")
 	}
 	_, err = putAsset(tx, Asset{
 		SHA256: sum, OriginalPath: "note-history-v1/" + file, Kind: "note-history", Bytes: segment,
 	})
 	if err != nil {
-		return rawItem{}, false, err
+		return nil, size, err
 	}
-	return rawItem{id: item.id, raw: compacted, fields: fields}, true, nil
+	return &rawItem{id: item.id, raw: compacted, fields: fields}, nextSize, nil
 }

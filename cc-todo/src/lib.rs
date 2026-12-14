@@ -521,6 +521,18 @@ pub fn load(path: &Path) -> Result<Value> {
         Err(e) => Err(err(e)),
     }
 }
+/// Read a confirmed write's local view without a second CLI call or any
+/// remote request. An unprovable remote cache returns an error to the caller.
+pub fn read_confirmed_store(path: &Path) -> std::result::Result<Value, StoreError> {
+    let _lock = Lock::acquire_existing(&path.with_file_name("todo.lock"), Duration::ZERO)
+        .map_err(|error| StoreError::Io(std::io::Error::other(error)))?;
+    if cc_job_policy::todo_remote::has_cache_state(path) {
+        cc_job_policy::todo_store::read_confirmed_cache_after_lock(path)
+    } else {
+        read_store(path)
+    }
+}
+
 pub fn save(path: &Path, db: &Value) -> Result<()> {
     cc_job_policy::todo_store::write(path, db).map_err(err)
 }

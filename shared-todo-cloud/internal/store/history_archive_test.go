@@ -4,23 +4,24 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 )
 
 // Put nearly all of the size in indentation, keeping this fixture small
 // enough to exercise the real cap under the race detector.
-func browserArchivePadding(t *testing.T, edited, history json.RawMessage) json.RawMessage {
+func browserArchivePadding(t *testing.T, edited json.RawMessage, histories ...json.RawMessage) json.RawMessage {
 	t.Helper()
 	const depth = 112
 	elements := (MaxDocumentBytes - (64 << 10)) / (depth + 6)
 	fields := map[string]json.RawMessage{
-		"id": json.RawMessage(`3`), "padding": json.RawMessage(`""`),
+		"id": json.RawMessage(strconv.Itoa(len(histories) + 2)), "padding": json.RawMessage(`""`),
 		"nested": json.RawMessage(strings.Repeat("[", depth) + strings.Repeat("0,", elements-1) + "0" + strings.Repeat("]", depth)),
 	}
 	ledger := map[string]json.RawMessage{
-		"next_id": json.RawMessage(`4`),
-		"items":   encodeArray([]json.RawMessage{edited, history, encodeObject(fields)}),
+		"next_id": json.RawMessage(strconv.Itoa(len(histories) + 3)),
+		"items":   encodeArray(append(append([]json.RawMessage{edited}, histories...), encodeObject(fields))),
 	}
 	size, err := measureJSON(encodeObject(ledger), 0)
 	if err != nil || size.Pretty >= MaxDocumentBytes {
@@ -152,4 +153,87 @@ func TestBrowserArchiveRejectsConflictingDuplicateReferences(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBrowserArchiveSkipsRawSavingsThatWorsenPrettyOverflow(t *testing.T) {
+	s, _ := stateFixture(t)
+	beforeEdit := json.RawMessage(`{"id":1,"title":"task","status":"todo","note":"keep"}`)
+	edit := json.RawMessage(`{"id":1,"title":"tasks","status":"todo","note":"keep"}`)
+	short := json.RawMessage(`{"id":2,"note":"retained","note_history":[{"note":"note 001","updated":"2026-12-14"},{"note":"note 002","updated":"2026-12-14"},{"note":"note 003","updated":"2026-12-14"},{"note":"note 004","updated":"2026-12-14"},{"note":"note 005","updated":"2026-12-14"}],"title":"todo"}`)
+	long := json.RawMessage(`{"id":3,"note":"untouched","note_history":["` + strings.Repeat("x", 255) + `"],"title":"large-compact-history","wait_on":[2]}`)
+	padding := browserArchivePadding(t, edit, short, long)
+
+	// Build the two would-be rows independently of the archive planner.
+	pack := func(original json.RawMessage) (json.RawMessage, string) {
+		t.Helper()
+		fields, id, err := itemFields(original)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries := fields["note_history"]
+		var list []json.RawMessage
+		if err := json.Unmarshal(entries, &list); err != nil {
+			t.Fatal(err)
+		}
+		segment, err := json.Marshal(struct {
+			Domain  string          `json:"domain"`
+			Entries json.RawMessage `json:"entries"`
+			ItemID  int64           `json:"todo_id"`
+		}{"cc-todo-note-history-v1", entries, id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sha := digest(segment)
+		reference, err := json.Marshal(map[string]any{
+			"domain": "cc-todo-note-history-v1", "todo_id": id, "bytes": len(segment),
+			"entries": len(list), "sha256": sha, "file": strconv.FormatInt(id, 10) + "-" + sha + ".json",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields["note_history"] = json.RawMessage("[]")
+		fields["note_history_archives"] = encodeArray([]json.RawMessage{reference})
+		return encodeObject(fields), sha
+	}
+	shorter, shortSHA := pack(short)
+	larger, longSHA := pack(long)
+	pretty := func(row2, row3 json.RawMessage) documentSize {
+		t.Helper()
+		doc := encodeObject(map[string]json.RawMessage{
+			"next_id": json.RawMessage("5"), "items": encodeArray([]json.RawMessage{edit, row2, row3, padding}),
+		})
+		size, err := measureJSON(doc, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return size
+	}
+	before := pretty(short, long)
+	shortOnly := pretty(shorter, long)
+	both := pretty(shorter, larger)
+	if before.Pretty != 67108865 || shortOnly.Pretty != 67108844 || both.Pretty != 67108895 ||
+		before.Raw >= MaxDocumentBytes || before.Compact >= MaxDocumentBytes || len(larger) >= len(long) {
+		t.Fatalf("fixture sizes differ: before=%+v short=%+v both=%+v", before, shortOnly, both)
+	}
+	seed, err := s.Update(UpdateRequest{RequestID: "pretty-mixed-seed", Upserts: []json.RawMessage{beforeEdit, short, long, padding}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.UpdateWithHistory(UpdateRequest{RequestID: "pretty-mixed-edit", BaseRevision: seed.Revision, BaseStateID: seed.StateID, Upserts: []json.RawMessage{edit}})
+	if err != nil || got.Revision != seed.Revision+1 || got.Upserts != 2 {
+		t.Fatalf("expected edit and one useful archive at %d bytes; got revision %d with %d upserts: %v", shortOnly.Pretty, got.Revision, got.Upserts, err)
+	}
+	for index, want := range []json.RawMessage{edit, shorter, long, padding} {
+		item, err := s.Item(int64(index + 1))
+		if err != nil || !bytes.Equal(item.Item, want) {
+			t.Fatalf("unexpected bytes for row %d: %v", index+1, err)
+		}
+	}
+	if asset, err := s.Asset(shortSHA); err != nil || digest(asset.Bytes) != shortSHA {
+		t.Fatalf("valid archive not in same transaction: %v", err)
+	}
+	if _, err := s.Asset(longSHA); !errors.Is(err, ErrNotFound) {
+		t.Fatal("an archive that worsens the active limit was published")
+	}
+	t.Logf("PC-size %d; only short %d; both %d; committed revision %d", before.Pretty, shortOnly.Pretty, both.Pretty, got.Revision)
 }

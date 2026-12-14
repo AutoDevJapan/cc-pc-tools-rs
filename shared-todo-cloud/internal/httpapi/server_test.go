@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -489,5 +491,56 @@ func TestBrowserCapacityRejectionRetainsDraftAndUnchangedLedger(t *testing.T) {
 	}
 	if _, err := ledger.Operation("oversize-draft"); err == nil {
 		t.Fatal("rejected browser save allocated an operation receipt")
+	}
+}
+
+func TestUnchangedBrowserEditKeepsLeadingNewlines(t *testing.T) {
+	for _, tc := range []struct{ name, note string }{
+		{"leading LF", "\n\nleading <&"},
+		{"LF only", "\n"},
+		{"two LF only", "\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testServer(t)
+			owner := authenticated(t, s)
+			item, err := s.Store.Item(1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fields := object(item.Item)
+			fields["note"] = raw(tc.note)
+			fields["note_history"] = json.RawMessage(`[{"note":"original history"}]`)
+			if _, err := s.Store.Update(store.UpdateRequest{
+				RequestID: "edit-lf-fixture", BaseRevision: item.Revision, Upserts: []json.RawMessage{raw(fields)},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			before, err := s.Store.Item(1)
+			if err != nil || text(object(before.Item)["note"]) != tc.note {
+				t.Fatalf("fixture note differs: %v", err)
+			}
+			dashboard := perform(s, http.MethodGet, "/?task=1", "", "", owner, "")
+			// The parser drops the first LF token after the opening tag.
+			want := "<textarea name=\"note\" rows=\"10\">\n" + html.EscapeString(tc.note) + "</textarea>"
+			if dashboard.Code != http.StatusOK || !strings.Contains(dashboard.Body.String(), want) {
+				t.Fatalf("edit textarea lost its leading newline guard (HTTP %d)", dashboard.Code)
+			}
+			form := url.Values{
+				"csrf": {s.csrf(owner.Value)}, "request_id": {"edit-lf-unchanged"}, "revision": {fmt.Sprint(before.Revision)},
+				"id": {"1"}, "title": {"task 001"}, "status": {"todo"},
+				"note": {strings.ReplaceAll(tc.note, "\n", "\r\n")},
+			}
+			response := perform(s, http.MethodPost, "/tasks", form.Encode(), "", owner, testOrigin)
+			if response.Code != http.StatusSeeOther {
+				t.Fatalf("unchanged form rejected: %d", response.Code)
+			}
+			after, err := s.Store.Item(1)
+			if err != nil || after.Revision != before.Revision || !bytes.Equal(after.Item, before.Item) {
+				t.Fatalf("unchanged form modified the note, history or revision: %v", err)
+			}
+			if _, err := s.Store.Operation("edit-lf-unchanged"); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("unchanged form recorded an operation: %v", err)
+			}
+		})
 	}
 }

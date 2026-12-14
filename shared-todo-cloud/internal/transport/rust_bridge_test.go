@@ -303,6 +303,32 @@ func TestRustCLIEditWithLargerCloudSpellingStillArchives(t *testing.T) {
 	testRustCLIEditAtCapacity(t, true)
 }
 
+// Fill the real PC size limit with indentation in an old history entry. This
+// keeps its compact snapshot, uploaded segment and later downloads small.
+func addHistoryIndentation(t *testing.T, entry map[string]any, row func() []byte) {
+	t.Helper()
+	const depth = 112                 // Stay below the Rust JSON deserializer's depth limit.
+	const headroom = (8 << 10) + 1024 // Budget for the edit and other rows.
+	nested := func(elements int) json.RawMessage {
+		return json.RawMessage(strings.Repeat("[", depth) + strings.Repeat("0,", elements-1) + "0" + strings.Repeat("]", depth))
+	}
+	entry["fixture_padding"] = nested(1)
+	var pretty bytes.Buffer
+	if err := json.Indent(&pretty, row(), "  ", " "); err != nil {
+		t.Fatal(err)
+	}
+	if pretty.Len() >= store.MaxDocumentBytes-headroom {
+		t.Fatal("expected a small history row before padding")
+	}
+	// Nesting is root items (2), row (1), note_history (1), entry (1),
+	// plus depth. Each further zero adds a comma, LF, indentation, digit.
+	elements := 1 + (store.MaxDocumentBytes-headroom-pretty.Len())/(depth+8)
+	entry["fixture_padding"] = nested(elements)
+	if len(row()) >= 2<<20 {
+		t.Fatal("fixture should fill the pretty limit without a large raw row")
+	}
+}
+
 func testRustCLIEditAtCapacity(t *testing.T, cloudSpelling bool) {
 	t.Helper()
 	cli, bridge := os.Getenv("TODO_REMOTE_TEST_CLI"), os.Getenv("TODO_REMOTE_TEST_BRIDGE")
@@ -336,11 +362,17 @@ func testRustCLIEditAtCapacity(t *testing.T, cloudSpelling bool) {
 		// Keep the preserved compact document below the cap even when its pretty form exceeds it.
 		row["compact_values"] = make([]int, 4096)
 	}
-	var rowPretty bytes.Buffer
-	if err := json.Indent(&rowPretty, wire(row), "  ", " "); err != nil {
-		t.Fatal(err)
+	if cloudSpelling {
+		firstHistory["note"] = "small archived note"
+		addHistoryIndentation(t, firstHistory, func() []byte { return wire(row) })
+	} else {
+		// Retain one physical 64 MiB boundary case for asset transport.
+		var rowPretty bytes.Buffer
+		if err := json.Indent(&rowPretty, wire(row), "  ", " "); err != nil {
+			t.Fatal(err)
+		}
+		firstHistory["note"] = strings.Repeat("x", store.MaxDocumentBytes-(8<<10)-rowPretty.Len())
 	}
-	firstHistory["note"] = strings.Repeat("x", store.MaxDocumentBytes-(8<<10)-rowPretty.Len())
 	dependency := json.RawMessage("{\"id\":2,\"note\":\"untouched\",\"status\":\"todo\"}")
 	_, err = ledger.Update(store.UpdateRequest{
 		RequestID: "capacity-fixture-seed",
@@ -536,9 +568,11 @@ func TestRustCLIReadsAndRestoresHistoryFromAnotherCache(t *testing.T) {
 	}
 	run := func(home string, args ...string) []byte {
 		t.Helper()
+		started := time.Now()
 		code, out, stderr := runRustCLIOutcome(t, cli, home, args...)
+		t.Logf("%s: %s", args[0], time.Since(started).Round(time.Millisecond))
 		if code != 0 {
-			t.Fatalf("fixture %v failed: %s", args, stderr)
+			t.Fatalf("fixture %v failed (exit %d): %s", args, code, stderr)
 		}
 		return out
 	}
@@ -579,7 +613,6 @@ func TestRustCLIReadsAndRestoresHistoryFromAnotherCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const spaceForEdit = 8 << 10
 	var rows struct {
 		Items []json.RawMessage
 	}
@@ -590,14 +623,12 @@ func TestRustCLIReadsAndRestoresHistoryFromAnotherCache(t *testing.T) {
 	if err := json.Unmarshal(rows.Items[0], &row); err != nil {
 		t.Fatal(err)
 	}
-	row["note_history"] = json.RawMessage("[{\"note\":\"\"}]")
-	var pretty bytes.Buffer
-	if err := json.Indent(&pretty, wire(row), "  ", " "); err != nil {
-		t.Fatal(err)
-	}
-	payload := store.MaxDocumentBytes - spaceForEdit - pretty.Len() - 1024
-	text := strings.Repeat("x", payload)
-	row["note_history"] = json.RawMessage("[{\"note\":\"" + text + "\"}]")
+	nextHistory := map[string]any{"note": "second PC history"}
+	addHistoryIndentation(t, nextHistory, func() []byte {
+		row["note_history"] = wire([]map[string]any{nextHistory})
+		return wire(row)
+	})
+	row["note_history"] = wire([]map[string]any{nextHistory})
 	_, err = ledger.Update(store.UpdateRequest{
 		RequestID: "new-pc-next-history-fixture", BaseRevision: current.Revision, BaseStateID: current.StateID,
 		Upserts: []json.RawMessage{wire(row)},

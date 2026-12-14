@@ -51,23 +51,12 @@ func assertSizeIndex(t *testing.T, s *Store) {
 		if err != nil {
 			return err
 		}
-		root, err := object(tx.Bucket(bControl).Get(kMeta))
+		size, err := documentSizeWithTotals(tx.Bucket(bControl).Get(kMeta), total)
 		if err != nil {
 			return err
 		}
-		root["items"] = json.RawMessage("[]")
-		base, err := measureJSON(encodeObject(root), 0)
-		if err != nil {
-			return err
-		}
-		rawBytes, compactBytes, prettyBytes := base.Raw, base.Compact, base.Pretty
-		if total.Count != 0 {
-			rawBytes += total.Raw + total.Count - 1
-			compactBytes += total.Compact + total.Count - 1
-			prettyBytes += total.Pretty + total.Count*4 + 1
-		}
-		if rawBytes != uint64(len(snap.Document)) || compactBytes != uint64(compact.Len()) || prettyBytes != uint64(pretty.Len()) {
-			t.Fatalf("indexed document bytes differ: raw=%d compact=%d pretty=%d", rawBytes, compactBytes, prettyBytes)
+		if size.Raw != uint64(len(snap.Document)) || size.Compact != uint64(compact.Len()) || size.Pretty != uint64(pretty.Len()) {
+			t.Fatalf("indexed document bytes differ: raw=%d compact=%d pretty=%d", size.Raw, size.Compact, size.Pretty)
 		}
 		return nil
 	})

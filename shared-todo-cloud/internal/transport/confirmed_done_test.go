@@ -27,7 +27,7 @@ func TestRustCLIConfirmedDoneSurvivesStaleCache(t *testing.T) {
 	t.Cleanup(func() { _ = ledger.Close() })
 	seed, err := ledger.Update(store.UpdateRequest{
 		RequestID: "confirmed-done-seed",
-		Upserts:   []json.RawMessage{json.RawMessage(`{"id":1,"project":"demo","title":"fixture","status":"todo","note":"before"}`)},
+		Upserts:   []json.RawMessage{json.RawMessage(`{"id":1,"project":"demo","title":"fixture","status":"done","progress":100,"note":"completed","updated":"2000-01-01 00:00"}`)},
 		Meta:      json.RawMessage(`{"next_id":2,"projects":{"demo":"C:/fixture"}}`),
 	})
 	if err != nil {
@@ -82,8 +82,10 @@ func TestRustCLIConfirmedDoneSurvivesStaleCache(t *testing.T) {
 		Status   string
 		Note     string
 		Progress int
+		Updated  string
 	}
-	if err := json.Unmarshal(item.Item, &row); err != nil || row.Status != "done" || row.Note != "completed" || row.Progress != 100 {
+	if err := json.Unmarshal(item.Item, &row); err != nil || row.Status != "done" || row.Note != "completed" || row.Progress != 100 ||
+		row.Updated == "" || row.Updated == "2000-01-01 00:00" {
 		t.Fatalf("Cloud completion differs: %+v, %v", row, err)
 	}
 	if code, _, _ := runRustCLIOutcome(t, cli, home, "list", "demo"); code != 0 {

@@ -320,6 +320,14 @@ pub fn read_capacity_after_lock(path: &Path) -> Result<Value, Error> {
     }
 }
 
+/// Read the installed remote cache under the ordinary byte lock, after a
+/// successful command. Pending reconciliation still counts as a saved write.
+pub fn read_confirmed_cache_after_lock(path: &Path) -> Result<Value, Error> {
+    parse(&crate::todo_remote::verified_confirmed_cache_after_lock(
+        path,
+    )?)
+}
+
 /// Read bounded original bytes for independent digest validation.
 pub fn read_bytes(path: &Path) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::new();

@@ -267,9 +267,44 @@ fn valid_digest(value: &str) -> bool {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CacheRevision {
     revision: u64,
+    #[serde(default)]
     state_id: String,
     sha256: String,
+    #[serde(default)]
     bytes: u64,
+}
+
+fn pending_cache_refresh(path: &Path) -> bool {
+    ["todo.json.remote-pending", "todo.json.remote-invalid"]
+        .iter()
+        .any(|name| !marker_absent(&path.with_file_name(name)))
+}
+
+/// Include interrupted or legacy activation so readback cannot fall back to
+/// an unverified local row while a remote cache is being reconciled.
+pub fn has_cache_state(path: &Path) -> bool {
+    is_store(path)
+        && (pending_cache_refresh(path)
+            || ["todo.remote.json", "todo.json.remote-revision"]
+                .iter()
+                .any(|name| !marker_absent(&path.with_file_name(name))))
+}
+
+/// The caller holds the same local byte lock as the writer. This reads the
+/// installed cache generation without acquiring a remote lease or syncing.
+pub(crate) fn verified_confirmed_cache_after_lock(
+    path: &Path,
+) -> Result<Vec<u8>, crate::todo_store::Error> {
+    use crate::todo_store::Error;
+
+    if pending_cache_refresh(path) {
+        return Err(cache_mismatch());
+    }
+    if !enabled(path).map_err(Error::Io)? {
+        return Err(cache_mismatch());
+    }
+    let cache = cache_revision(path)?;
+    verified_cache_bytes(path, &cache)
 }
 
 /// The caller holds todo.lock. Return the same cache bytes verified against
@@ -282,11 +317,8 @@ pub(crate) fn verified_capacity_cache_after_lock(
     if !is_store(path) {
         return Ok(None);
     }
-    if ["todo.json.remote-pending", "todo.json.remote-invalid"]
-        .iter()
-        .any(|name| !marker_absent(&path.with_file_name(name)))
-    {
-        return Err(Error::Io(error("todo_remote_cache_revision_mismatch")));
+    if pending_cache_refresh(path) {
+        return Err(cache_mismatch());
     }
 
     let Some(cfg) = settings(path).map_err(Error::Io)? else {
@@ -320,17 +352,34 @@ fn verify_capacity_cache(
     path: &Path,
     version: impl FnOnce() -> io::Result<CacheVersion>,
 ) -> Result<Vec<u8>, crate::todo_store::Error> {
-    use crate::todo_store::{self, Error};
-    use sha2::{Digest, Sha256};
+    use crate::todo_store::Error;
 
-    let mismatch = || Error::Io(error("todo_remote_cache_revision_mismatch"));
-    let cache_io = |err: io::Error| {
-        if err.kind() == io::ErrorKind::NotFound {
-            Error::Io(error("todo_remote_cache_unavailable"))
-        } else {
-            Error::Io(err)
-        }
-    };
+    let cache = cache_revision(path)?;
+    if cache.state_id.is_empty() || cache.bytes == 0 {
+        return Err(cache_mismatch());
+    }
+    let remote = version().map_err(Error::Io)?;
+    if cache.revision != remote.revision || cache.state_id != remote.state_id {
+        return Err(cache_mismatch());
+    }
+    verified_cache_bytes(path, &cache)
+}
+
+fn cache_mismatch() -> crate::todo_store::Error {
+    crate::todo_store::Error::Io(error("todo_remote_cache_revision_mismatch"))
+}
+
+fn cache_io(err: io::Error) -> crate::todo_store::Error {
+    crate::todo_store::Error::Io(if err.kind() == io::ErrorKind::NotFound {
+        error("todo_remote_cache_unavailable")
+    } else {
+        err
+    })
+}
+
+fn cache_revision(path: &Path) -> Result<CacheRevision, crate::todo_store::Error> {
+    use crate::todo_store::{self, Error};
+
     let mut sidecar = Vec::new();
     File::open(path.with_file_name("todo.json.remote-revision"))
         .map_err(cache_io)?
@@ -338,28 +387,33 @@ fn verify_capacity_cache(
         .read_to_end(&mut sidecar)
         .map_err(Error::Io)?;
     if sidecar.len() > 4096 {
-        return Err(mismatch());
+        return Err(cache_mismatch());
     }
-    let cache: CacheRevision = serde_json::from_slice(&sidecar).map_err(|_| mismatch())?;
-    if !valid_digest(&cache.state_id)
+    let cache: CacheRevision = serde_json::from_slice(&sidecar).map_err(|_| cache_mismatch())?;
+    if (!cache.state_id.is_empty() && !valid_digest(&cache.state_id))
         || !valid_digest(&cache.sha256)
-        || cache.bytes == 0
         || cache.bytes > todo_store::MAX_BYTES as u64
     {
-        return Err(mismatch());
+        return Err(cache_mismatch());
     }
+    Ok(cache)
+}
 
-    let remote = version().map_err(Error::Io)?;
-    if cache.revision != remote.revision || cache.state_id != remote.state_id {
-        return Err(mismatch());
-    }
+fn verified_cache_bytes(
+    path: &Path,
+    cache: &CacheRevision,
+) -> Result<Vec<u8>, crate::todo_store::Error> {
+    use crate::todo_store::{self, Error};
+    use sha2::{Digest, Sha256};
+
     let bytes = todo_store::read_bytes(path).map_err(|err| match err {
         Error::Io(err) => cache_io(err),
         other => other,
     })?;
-    if bytes.len() as u64 != cache.bytes || format!("{:x}", Sha256::digest(&bytes)) != cache.sha256
+    if (cache.bytes != 0 && bytes.len() as u64 != cache.bytes)
+        || format!("{:x}", Sha256::digest(&bytes)) != cache.sha256
     {
-        return Err(mismatch());
+        return Err(cache_mismatch());
     }
     Ok(bytes)
 }
@@ -1088,6 +1142,49 @@ mod tests {
             verify_capacity_cache(&path, || panic!("invalid metadata reached the bridge")).is_err()
         );
         assert_eq!(fs::read(&path).unwrap(), source);
+    }
+
+    #[test]
+    fn confirmed_cache_reads_only_installed_bytes_without_a_bridge() {
+        use sha2::{Digest, Sha256};
+
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("todo.json");
+        let sidecar = path.with_file_name("todo.json.remote-revision");
+        fs::write(
+            path.with_file_name("todo.remote.json"),
+            json!({
+                "bridge": home.path().join("bridge-must-not-run"),
+                "credentials": home.path().join("unneeded-credentials"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let source = b"{\"items\":[]}";
+        fs::write(&path, source).unwrap();
+        let mut metadata = json!({
+            "revision": 9007199254740993u64,
+            "stateId": "a".repeat(64),
+            "sha256": format!("{:x}", Sha256::digest(source)),
+            "bytes": source.len(),
+        });
+        fs::write(&sidecar, metadata.to_string()).unwrap();
+        assert_eq!(verified_confirmed_cache_after_lock(&path).unwrap(), source);
+        for name in ["todo.json.remote-pending", "todo.json.remote-invalid"] {
+            let marker = path.with_file_name(name);
+            fs::write(&marker, b"owned sidecar placeholder").unwrap();
+            assert!(verified_confirmed_cache_after_lock(&path).is_err());
+            assert_eq!(fs::read(&marker).unwrap(), b"owned sidecar placeholder");
+            fs::remove_file(marker).unwrap();
+        }
+        fs::write(&path, b"{\"items\":{}}").unwrap();
+        assert!(verified_confirmed_cache_after_lock(&path).is_err());
+        fs::write(&path, source).unwrap();
+        let fields = metadata.as_object_mut().unwrap();
+        fields.remove("stateId");
+        fields.remove("bytes");
+        fs::write(&sidecar, metadata.to_string()).unwrap();
+        assert_eq!(verified_confirmed_cache_after_lock(&path).unwrap(), source);
     }
 
     #[test]

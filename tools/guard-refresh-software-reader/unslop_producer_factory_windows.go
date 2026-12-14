@@ -83,8 +83,9 @@ func observeUnslopExecution(ctx context.Context, lease unslopProducerFactoryLeas
 		return unslopExecutionObservation{}, err
 	}
 	held, err := lease.Execution(ctx, purpose)
-	if ctx.Err() != nil {
-		return unslopExecutionObservation{}, ctx.Err()
+	if cancelled := ctx.Err(); cancelled != nil {
+		// Begin uses the returned error to report cleanup separately from cancellation.
+		return unslopExecutionObservation{}, errors.Join(cancelled, err)
 	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -101,8 +102,8 @@ func observeUnslopExecution(ctx context.Context, lease unslopProducerFactoryLeas
 		return unslopExecutionObservation{}, errUnslopFactoryToolchain
 	}
 	err = held.rust.Recheck(ctx)
-	if ctx.Err() != nil {
-		return unslopExecutionObservation{}, ctx.Err()
+	if cancelled := ctx.Err(); cancelled != nil {
+		return unslopExecutionObservation{}, errors.Join(cancelled, err)
 	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

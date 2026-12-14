@@ -20,6 +20,7 @@ type unslopFactoryTestLease struct {
 	root                                   askNativeProcess
 	worker                                 askProducerWorkerResult
 	pending                                syntheticUnslopPending
+	executionError                         func() error
 	mode                                   string
 	acquired, observations, starts, stages int
 }
@@ -106,6 +107,9 @@ func (l *unslopFactoryTestLease) Execution(_ context.Context, purpose unslopTool
 	l.observations++
 	if purpose != fixedUnslopToolchainPurpose() {
 		return unslopHeldExecution{}, errors.New("unexpected execution purpose")
+	}
+	if l.executionError != nil {
+		return unslopHeldExecution{}, l.executionError()
 	}
 	held := l.execution
 	if l.mode == "rust-buffer-substituted-before-start" && l.observations == 2 {
@@ -294,6 +298,133 @@ func TestUnslopFactoryRejectsInvalidConfiguredRustRootsBeforeAcquisition(t *test
 				t.Fatalf("invalid rust roots accepted: %+v", result)
 			}
 		})
+	}
+}
+
+func TestUnslopFactoryPreservesInitialCheckCleanup(t *testing.T) {
+	for _, check := range []string{"execution", "rust-recheck"} {
+		for _, tc := range []struct {
+			name           string
+			cancelContext  bool
+			returnNil      bool
+			cause          error
+			attemptCleanup bool
+			unconfirmed    bool
+			wantCancelled  bool
+		}{
+			{name: "cancel-with-cleanup-failure", cancelContext: true, cause: context.Canceled, attemptCleanup: true, unconfirmed: true, wantCancelled: true},
+			{name: "cancel-with-confirmed-cleanup", cancelContext: true, cause: context.Canceled, attemptCleanup: true, wantCancelled: true},
+			{name: "cancel-with-cleanup-in-operation-error", cancelContext: true, attemptCleanup: true, unconfirmed: true, wantCancelled: true},
+			{name: "returned-cancel-with-cleanup-failure", cause: context.Canceled, attemptCleanup: true, unconfirmed: true, wantCancelled: true},
+			{name: "cancel-only", cancelContext: true, returnNil: true, wantCancelled: true},
+			{name: "ordinary-failure"},
+		} {
+			t.Run(check+"/"+tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				lease := syntheticUnslopFactoryLease(t)
+				var order []int
+				one := &historyCleanupTestCloser{id: 1, order: &order}
+				two := &historyCleanupTestCloser{id: 2, order: &order, fail: tc.unconfirmed}
+				checks := 0
+				fail := func() error {
+					checks++
+					if tc.cancelContext {
+						cancel()
+					}
+					if tc.returnNil {
+						return nil
+					}
+					err := errors.Join(tc.cause, errors.New(captureCleanupPrivateDetail))
+					if tc.attemptCleanup {
+						err = finishSoftwareAcquisition(err, one, two)
+					}
+					return err
+				}
+				rechecks := 0
+				lease.execution.rust.Recheck = func(context.Context) error {
+					rechecks++
+					if check == "rust-recheck" {
+						return fail()
+					}
+					return nil
+				}
+				if check == "execution" {
+					lease.executionError = fail
+				}
+
+				factory := lease.factory()
+				var out bytes.Buffer
+				code := runUnslopPurpose(ctx, []string{"--capture-unslop-release"}, &out, unslopPurposeRuntime{captureFactory: &factory})
+				if bytes.Contains(out.Bytes(), []byte(captureCleanupPrivateDetail)) {
+					t.Fatal("private observation error reached JSON")
+				}
+				var result captureCleanupTestResult
+				if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+					t.Fatal(err)
+				}
+				wantReason := "capture_owner_inputs_unqualified"
+				wantRechecks := 0
+				if check == "rust-recheck" {
+					wantReason = "capture_rust_toolchain_unqualified"
+					wantRechecks = 1
+				}
+				if tc.wantCancelled {
+					wantReason = "unslop_cancelled"
+				}
+				if code != 1 || result.Reason != wantReason || result.Cancelled != tc.wantCancelled ||
+					result.Qualified || result.ReceiptPublished || result.Receipt != nil {
+					t.Fatalf("unexpected initial-check result: exit=%d reason=%q cancelled=%t published=%t",
+						code, result.Reason, result.Cancelled, result.ReceiptPublished)
+				}
+				if checks != 1 || lease.acquired != 1 || lease.observations != 1 || rechecks != wantRechecks ||
+					lease.starts != 0 || lease.stages != 0 || lease.closes != 1 {
+					t.Fatal("initial-check failure advanced capture or did not close the input lease once")
+				}
+				if !tc.attemptCleanup {
+					if result.Cleanup != nil || one.calls != 0 || two.calls != 0 {
+						t.Fatal("reported cleanup without a cleanup attempt")
+					}
+					return
+				}
+				if one.calls != 1 || two.calls != 1 || historyCleanupRegistryContains(two) != tc.unconfirmed {
+					t.Fatal("partial cleanup did not attempt both closes and retain the unconfirmed owner")
+				}
+				want := captureCleanupTestFacts{BeginCleanupAttempted: 2, BeginCleanupFailed: tc.unconfirmed}
+				if tc.unconfirmed {
+					want.BeginCleanupUnconfirmed = 1
+				}
+				if result.Cleanup == nil || *result.Cleanup != want {
+					t.Fatalf("cleanup=%+v, want %+v", result.Cleanup, want)
+				}
+			})
+		}
+	}
+}
+
+func TestUnslopFactoryKeepsPublishedReceiptFactDuringCancellationAndCleanupFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	lease := syntheticUnslopFactoryLease(t)
+	lease.pending.afterPublication = cancel
+	lease.pending.fault = "export_close_failed"
+
+	factory := lease.factory()
+	var out bytes.Buffer
+	code := runUnslopPurpose(ctx, []string{"--capture-unslop-release"}, &out, unslopPurposeRuntime{captureFactory: &factory})
+	var result captureCleanupTestResult
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	want := captureCleanupTestFacts{PendingCloseFailed: true}
+	if code != 1 || result.Reason != "capture_export_close_failed" || !result.Cancelled ||
+		!result.ReceiptPublished || result.Qualified || result.Receipt != nil ||
+		result.Cleanup == nil || *result.Cleanup != want {
+		t.Fatalf("published result was overwritten: exit=%d result=%+v", code, result)
+	}
+	if !lease.pending.published || lease.pending.commits != 1 || lease.pending.aborts != 0 ||
+		lease.pending.closes != 1 || lease.closes != 1 || !lease.worker.ACKReceived {
+		t.Fatal("cancelled published capture changed publication or cleanup")
 	}
 }
 

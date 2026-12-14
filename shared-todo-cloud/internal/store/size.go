@@ -208,16 +208,62 @@ func fitsDocument(terms ...uint64) bool {
 }
 
 func checkDocumentSize(tx *bolt.Tx, meta []byte) error {
+	total, err := decodeSize(tx.Bucket(bControl).Get(kItemSizes))
+	if err != nil {
+		return err
+	}
+	return checkSizeWithTotals(meta, total)
+}
+
+// This check uses the same retained index and normalized metadata as a commit.
+// No item, revision, lease, or operation receipt is changed.
+func checkCandidateSize(tx *bolt.Tx, items []rawItem, deletes []int64, meta []byte) error {
+	total, err := decodeSize(tx.Bucket(bControl).Get(kItemSizes))
+	if err != nil {
+		return err
+	}
+	index := tx.Bucket(bItemSizes)
+	remove := func(id int64) error {
+		k := key(uint64(id))
+		prior := index.Get(k)
+		if prior == nil && tx.Bucket(bItems).Get(k) == nil {
+			return nil
+		}
+		size, err := decodeSize(prior)
+		if err != nil {
+			return err
+		}
+		total, err = subtractSize(total, size)
+		return err
+	}
+	for _, item := range items {
+		if err := remove(item.id); err != nil {
+			return err
+		}
+		size, err := measureJSON(item.raw, 2)
+		if err != nil {
+			return err
+		}
+		total, err = sumSize(total, size)
+		if err != nil {
+			return err
+		}
+	}
+	for _, id := range deletes {
+		if err := remove(id); err != nil {
+			return err
+		}
+	}
+	return checkSizeWithTotals(meta, total)
+}
+
+func checkSizeWithTotals(meta []byte, total documentSize) error {
 	root, err := object(meta)
 	if err != nil {
 		return err
 	}
 	root["items"] = json.RawMessage("[]")
 	base, err := measureJSON(encodeObject(root), 0)
-	if err != nil {
-		return err
-	}
-	total, err := decodeSize(tx.Bucket(bControl).Get(kItemSizes))
 	if err != nil {
 		return err
 	}

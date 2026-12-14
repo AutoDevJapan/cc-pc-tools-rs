@@ -160,7 +160,11 @@ fn concurrent_cas_edits_at_the_real_ceiling_archive_once_and_reject_oversized_re
         String::from_utf8_lossy(&a.stderr),
         String::from_utf8_lossy(&b.stderr)
     );
-    let (loser, winning_note) = if a.status.success() { (b, "a") } else { (a, "b") };
+    let (loser, winning_note) = if a.status.success() {
+        (b, "a")
+    } else {
+        (a, "b")
+    };
     assert!(String::from_utf8_lossy(&loser.stderr).contains("note_changed"));
     let saved = cc_todo::load(&store).unwrap();
     assert!(fs::metadata(&store).unwrap().len() < 16384);
@@ -234,4 +238,56 @@ fn scheduler_and_answer_writers_use_the_canonical_unredacted_snapshot_contract()
             "{kind}"
         );
     }
+}
+
+#[test]
+fn restore_checks_original_decimal_bytes_at_the_ceiling() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let store = home.join("todo.json");
+    let exact = "0.10000000000000000000000000000000000000001";
+    let first = format!(
+        r#"{{"items":[{{"id":1,"note":"current","note_history":[{{"note":"{}","original":{exact}}}]}},{{"id":2,"note":""}}],"next_id":3}}"#,
+        "h".repeat(4096)
+    );
+    fs::write(&store, first).unwrap();
+    let receipt = success(home, &["archive-history", "1", "--apply"]);
+    let asset = home
+        .join("note-history-v1")
+        .join(receipt["archive"]["file"].as_str().unwrap());
+    let original_asset = fs::read(&asset).unwrap();
+    assert!(String::from_utf8_lossy(&original_asset).contains(exact));
+
+    let mut hot = cc_todo::load(&store).unwrap();
+    let mut rounded = hot.clone();
+    rounded["items"][0] = cc_todo::todo_history::materialized(&store, &hot["items"][0]).unwrap();
+    let reference = home.join("rounded-size-fixture.json");
+    cc_todo::save(&reference, &rounded).unwrap();
+    let rounded_size = fs::metadata(reference).unwrap().len() as usize;
+    let padding = cc_todo::STORE_MAX_BYTES - rounded_size - 1;
+    hot["items"][1]["note"] = json!("x".repeat(padding));
+    cc_todo::save(&store, &hot).unwrap();
+    let before = fs::read(&store).unwrap();
+
+    let rejected = cli(home, &["restore-history", "1", "--apply"]);
+    assert!(
+        !rejected.status.success(),
+        "rounded restoration was incorrectly accepted: {}",
+        String::from_utf8_lossy(&rejected.stdout)
+    );
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("todo_store_too_large"));
+    assert!(rejected.stdout.is_empty());
+    assert_eq!(
+        Sha256::digest(fs::read(&store).unwrap()),
+        Sha256::digest(&before)
+    );
+    assert_eq!(fs::read(&asset).unwrap(), original_asset);
+
+    hot["items"][1]["note"] = json!("small enough now");
+    cc_todo::save(&store, &hot).unwrap();
+    let accepted = success(home, &["restore-history", "1", "--apply"]);
+    assert_eq!(accepted["saved"], true);
+    let saved = fs::read_to_string(&store).unwrap();
+    assert!(saved.contains(exact), "restore lost the original decimal");
+    assert_eq!(fs::read(&asset).unwrap(), original_asset);
 }

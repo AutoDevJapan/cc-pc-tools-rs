@@ -146,6 +146,40 @@ func parseArchiveRef(id int64, raw []byte) (string, archiveRef, error) {
 	return file, archiveRef{id: id, sha: sha, bytes: size, entries: entries}, nil
 }
 
+// ReadHistoryAsset obtains only a segment listed by the pinned item. Existing
+// upload and download paths validate the same immutable archive contract.
+func ReadHistoryAsset(row []byte, sha string, size int64, fetch func() ([]byte, error)) ([]byte, error) {
+	fields, id, err := item(row)
+	if err != nil {
+		return nil, err
+	}
+	var refs []json.RawMessage
+	if json.Unmarshal(fields["note_history_archives"], &refs) != nil || refs == nil {
+		return nil, ErrArchiveReference
+	}
+	for _, raw := range refs {
+		_, archive, err := parseArchiveRef(id, raw)
+		if err != nil {
+			return nil, err
+		}
+		if archive.sha != sha || archive.bytes != size {
+			continue
+		}
+		asset, err := fetch()
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(asset)) != size || digest(asset) != sha {
+			return nil, ErrArchiveDigest
+		}
+		if err := validateArchive(asset, archive.id, archive.entries); err != nil {
+			return nil, err
+		}
+		return asset, nil
+	}
+	return nil, ErrArchiveReference
+}
+
 func validateArchive(raw []byte, id int64, entries uint64) error {
 	if err := validateJSON(raw); err != nil {
 		return ErrArchiveDocument

@@ -1722,12 +1722,17 @@ pub fn run(cli: Cli, paths: &Paths, notifier: &mut dyn Notifier) -> Result<()> {
     }
     let _lock = Lock::acquire(&paths.lock, Duration::from_secs(30))?;
     let mut db = load(&paths.store)?;
+    if let Command::RestoreHistory { id, apply: true } = &cli.command {
+        let receipt = cc_job_policy::todo_history::restore_exact(&paths.store, &db, *id)?;
+        println!("{receipt}");
+        return Ok(());
+    }
     let before_rename =
         matches!(cli.command, Command::RenameProject { dry_run: false, .. }).then(|| db.clone());
     let output = execute(&mut db, &cli.command, paths)?;
     let unchanged_history = matches!(
         cli.command,
-        Command::ArchiveHistory { apply: true, .. } | Command::RestoreHistory { apply: true, .. }
+        Command::ArchiveHistory { apply: true, .. }
     ) && output
         .first()
         .and_then(|line| serde_json::from_str::<Value>(line).ok())
@@ -1774,7 +1779,7 @@ pub fn run(cli: Cli, paths: &Paths, notifier: &mut dyn Notifier) -> Result<()> {
             .map_err(err)?;
         file.sync_all().map_err(err)?;
     }
-    if matches!(cli.command, Command::ArchiveHistory { .. } | Command::RestoreHistory { .. }) {
+    if matches!(cli.command, Command::ArchiveHistory { .. }) {
         cc_job_policy::todo_store::write_exact(&paths.store, &db).map_err(err)?;
     } else {
         save(&paths.store, &db)?;

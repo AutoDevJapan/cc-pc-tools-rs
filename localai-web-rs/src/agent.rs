@@ -837,20 +837,26 @@ impl Console {
         let item_id = match id {
             Some(n) => n,
             None => output
-                .split_whitespace()
-                .last()
-                .and_then(|n| n.parse().ok())
+                .trim()
+                .strip_prefix("added ")
+                .and_then(|id| id.parse::<u64>().ok())
+                .filter(|id| *id > 0)
                 .ok_or_else(external)?,
         };
-        let db = self.todos()?;
-        let item = db["items"]
-            .as_array()
-            .ok_or_else(io_fault)?
-            .iter()
-            .find(|i| i["id"] == item_id)
-            .cloned()
-            .ok_or_else(external)?;
-        Ok(json!({"item":item}))
+        let readback = self.todos().and_then(|db| {
+            db["items"]
+                .as_array()
+                .and_then(|items| items.iter().find(|i| i["id"] == item_id))
+                .cloned()
+                .ok_or_else(external)
+        });
+        match readback {
+            Ok(item) => Ok(json!({"item":item})),
+            // A successful add printed its confirmed ID. A lagging local
+            // cache must not turn that saved operation into a retryable error.
+            Err(_) if id.is_none() => Ok(json!({"item":{"id":item_id},"cache_refresh_pending":true})),
+            Err(error) => Err(error),
+        }
     }
     fn initialize(&self, state: &mut QueueState, jobs: &[Value]) -> Result<()> {
         if state.initialized {
@@ -4806,6 +4812,7 @@ mod tests {
         pr_state: Mutex<String>,
         lose_receipt: Mutex<bool>,
         fail_todo: Mutex<bool>,
+        stale_cache_after_add: Mutex<bool>,
         fail_receipt_metadata: Mutex<bool>,
         stall_allow: Mutex<bool>,
         admission_remaining: Mutex<Option<usize>>,
@@ -4967,6 +4974,9 @@ mod tests {
             let mut db: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
             if args[0] == "add" {
                 let id = db["next_id"].as_u64().unwrap();
+                if *self.stale_cache_after_add.lock().unwrap() {
+                    return Ok(format!("added {id}"));
+                }
                 db["next_id"] = json!(id + 1);
                 let note = args
                     .iter()
@@ -5062,6 +5072,7 @@ mod tests {
                 pr_state: Mutex::new("OPEN".into()),
                 lose_receipt: Mutex::new(false),
                 fail_todo: Mutex::new(false),
+                stale_cache_after_add: Mutex::new(false),
                 fail_receipt_metadata: Mutex::new(false),
                 stall_allow: Mutex::new(true),
                 admission_remaining: Mutex::new(None),
@@ -7746,6 +7757,22 @@ mod tests {
         }
         assert!(!f.console.paths.on().exists());
     }
+    #[test]
+    fn console_add_keeps_confirmed_receipt_while_cache_is_stale() {
+        let f = Fixture::new();
+        *f.fake.stale_cache_after_add.lock().unwrap() = true;
+        let before = f.console.todos().unwrap();
+        let result = f.console.api(
+            &Method::POST,
+            "todo/add",
+            json!({"project":"demo","title":"保存結果の確認"}),
+        ).unwrap();
+        assert_eq!(result, json!({"item":{"id":2},"cache_refresh_pending":true}));
+        assert_eq!(f.console.todos().unwrap(), before);
+        assert_eq!(f.fake.calls.lock().unwrap().iter()
+            .filter(|call| call.get(1).is_some_and(|operation| operation == "add")).count(), 1);
+    }
+
     #[test]
     fn exe_todo_is_preferred() {
         let f = Fixture::new();

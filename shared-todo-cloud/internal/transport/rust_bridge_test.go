@@ -296,6 +296,15 @@ func TestRustDirectWritersPreserveUnconfirmedOutcome(t *testing.T) {
 }
 
 func TestRustCLIEditAtCapacityUploadsHistoryBeforeCommit(t *testing.T) {
+	testRustCLIEditAtCapacity(t, false)
+}
+
+func TestRustCLIEditWithLargerCloudSpellingStillArchives(t *testing.T) {
+	testRustCLIEditAtCapacity(t, true)
+}
+
+func testRustCLIEditAtCapacity(t *testing.T, cloudSpelling bool) {
+	t.Helper()
 	cli, bridge := os.Getenv("TODO_REMOTE_TEST_CLI"), os.Getenv("TODO_REMOTE_TEST_BRIDGE")
 	if cli == "" || bridge == "" {
 		t.Skip("fresh CLI and bridge fixture binaries not supplied")
@@ -307,8 +316,10 @@ func TestRustCLIEditAtCapacityUploadsHistoryBeforeCommit(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = ledger.Close() })
 
-	historyNote := strings.Repeat("x", store.MaxDocumentBytes-(8<<10))
-	oldEntries := []any{map[string]any{"note": historyNote, "updated": "2026-01-01 08:00", "unknown": []any{1, nil}, "precise": json.RawMessage("0.10000000000000001")}, "重複", "重複"}
+	firstHistory := map[string]any{"note": "", "updated": "2026-01-01 08:00", "unknown": []any{1, nil}, "precise": json.RawMessage("0.10000000000000001")}
+	oldEntries := []any{firstHistory, "重複", "重複"}
+	const precise = "0.100000000000000000000000000000000000000000000000000000000000000000001"
+	const exactCount = 400
 	row := map[string]any{
 		"id": 1, "note": "before", "updated": "2026-01-01 09:00", "status": "wait",
 		"spec": "specs/synthetic-existing.md", "jobs": []string{"fixture-worker"}, "wait_on": []int{2},
@@ -316,6 +327,20 @@ func TestRustCLIEditAtCapacityUploadsHistoryBeforeCommit(t *testing.T) {
 		"owner_reply_id": "fixture-answer", "lastJob": nil, "lastjob": false,
 		"note_history": oldEntries,
 	}
+	if cloudSpelling {
+		numbers := make([]json.RawMessage, exactCount)
+		for i := range numbers {
+			numbers[i] = json.RawMessage(precise)
+		}
+		row["original_numbers"] = numbers
+		// Keep the preserved compact document below the cap even when its pretty form exceeds it.
+		row["compact_values"] = make([]int, 4096)
+	}
+	var rowPretty bytes.Buffer
+	if err := json.Indent(&rowPretty, wire(row), "  ", " "); err != nil {
+		t.Fatal(err)
+	}
+	firstHistory["note"] = strings.Repeat("x", store.MaxDocumentBytes-(8<<10)-rowPretty.Len())
 	dependency := json.RawMessage("{\"id\":2,\"note\":\"untouched\",\"status\":\"todo\"}")
 	_, err = ledger.Update(store.UpdateRequest{
 		RequestID: "capacity-fixture-seed",
@@ -328,8 +353,12 @@ func TestRustCLIEditAtCapacityUploadsHistoryBeforeCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(before.Document) > store.MaxDocumentBytes || len(before.Document) < store.MaxDocumentBytes-(8<<10) {
-		t.Fatalf("wrong synthetic starting size: %d", len(before.Document))
+	var beforePretty bytes.Buffer
+	if err = json.Indent(&beforePretty, before.Document, "", " "); err != nil {
+		t.Fatal(err)
+	}
+	if beforePretty.Len() > store.MaxDocumentBytes || beforePretty.Len() < store.MaxDocumentBytes-(16<<10) {
+		t.Fatalf("wrong synthetic starting pretty size: %d", beforePretty.Len())
 	}
 
 	api, err := httpapi.New(ledger, httpapi.Config{AdminToken: strings.Repeat("a", 40), SyncToken: strings.Repeat("s", 40)})
@@ -383,6 +412,15 @@ func TestRustCLIEditAtCapacityUploadsHistoryBeforeCommit(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("remote edit at capacity failed: %v: %s", err, out)
 	}
+	if cloudSpelling {
+		// The original Rust representation of the repeated decimals is 0.1.
+		// The PC path would otherwise select the unarchived commit on that shorter size.
+		shrink := exactCount * (len(precise) - len("0.1"))
+		if beforePretty.Len()+len(newNote)-shrink >= store.MaxDocumentBytes ||
+			beforePretty.Len()+len(newNote) <= store.MaxDocumentBytes {
+			t.Fatal("fixture does not cross between Rust and Cloud sizes")
+		}
+	}
 	select {
 	case published := <-checked:
 		if !published {
@@ -392,7 +430,7 @@ func TestRustCLIEditAtCapacityUploadsHistoryBeforeCommit(t *testing.T) {
 		t.Fatal("remote commit POST was never reached")
 	}
 	after, err := ledger.Snapshot()
-	if err != nil || after.Revision != before.Revision+1 || len(after.Document) >= 32<<10 {
+	if err != nil || after.Revision != before.Revision+1 || len(after.Document) >= 64<<10 {
 		t.Fatal("ordinary edit did not commit one compacted remote revision")
 	}
 	saved, rev, err := loadCache(path)
@@ -410,6 +448,9 @@ func TestRustCLIEditAtCapacityUploadsHistoryBeforeCommit(t *testing.T) {
 		if !bytes.Equal(actual[key], wire(row[key])) {
 			t.Errorf("changed untouched field %s", key)
 		}
+	}
+	if cloudSpelling && bytes.Count(actual["original_numbers"], []byte(precise)) != exactCount {
+		t.Fatal("normal edit did not preserve the Cloud spellings")
 	}
 	if !bytes.Equal(saved.items[2], dependency) {
 		t.Fatal("changed dependency row")
@@ -447,5 +488,138 @@ func TestRustCLIEditAtCapacityUploadsHistoryBeforeCommit(t *testing.T) {
 		if err = decoder.Decode(&entry); err != nil || !bytes.Equal(wire(entry), wire(value)) {
 			t.Errorf("archived entry %d changed", idx)
 		}
+	}
+}
+
+func TestRustCLIReadsAndRestoresHistoryFromAnotherCache(t *testing.T) {
+	cli, bridge := os.Getenv("TODO_REMOTE_TEST_CLI"), os.Getenv("TODO_REMOTE_TEST_BRIDGE")
+	if cli == "" || bridge == "" {
+		t.Skip("fresh CLI and bridge fixture binaries not supplied")
+	}
+	ledger, err := store.Open(filepath.Join(t.TempDir(), "fixture.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ledger.Close() })
+	const originalNumber = "0.100000000000000000000000000000000001"
+	_, err = ledger.Update(store.UpdateRequest{RequestID: "history-computer-seed", Upserts: []json.RawMessage{
+		json.RawMessage("{\"id\":1,\"note\":\"current\",\"wait_on\":[2],\"note_history\":[{\"note\":\"from the first PC\",\"number\":" + originalNumber + "}]}"),
+		json.RawMessage("{\"id\":2,\"note\":\"prerequisite\"}"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	api, err := httpapi.New(ledger, httpapi.Config{AdminToken: strings.Repeat("a", 40), SyncToken: strings.Repeat("s", 40)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(api)
+	t.Cleanup(server.Close)
+
+	newCache := func(id string) string {
+		home := t.TempDir()
+		config := filepath.Join(home, "fixture.dpapi")
+		mustWrite := func(path string, data []byte) {
+			t.Helper()
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := SaveConfig(config, Config{
+			BaseURL: server.URL, SyncToken: strings.Repeat("s", 40), ClientID: id,
+			CachePath: filepath.Join(home, "todo.json"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(filepath.Join(home, "todo.remote.json"), wire(map[string]string{"bridge": bridge, "credentials": config}))
+		return home
+	}
+	run := func(home string, args ...string) []byte {
+		t.Helper()
+		code, out, stderr := runRustCLIOutcome(t, cli, home, args...)
+		if code != 0 {
+			t.Fatalf("fixture %v failed: %s", args, stderr)
+		}
+		return out
+	}
+
+	writer := newCache("source-pc")
+	run(writer, "archive-history", "1", "--apply")
+	before, err := ledger.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := newCache("history-reader")
+	reading := run(reader, "history", "1")
+	if !bytes.Contains(reading, []byte("from the first PC")) {
+		t.Fatal("history entry is missing from a new cache")
+	}
+	unmodified, err := ledger.Snapshot()
+	if err != nil || unmodified.Revision != before.Revision || unmodified.StateID != before.StateID ||
+		!bytes.Equal(unmodified.Document, before.Document) {
+		t.Fatal("reading an archive changed the Cloud ledger")
+	}
+	restore := newCache("history-restorer")
+	result := run(restore, "restore-history", "1", "--apply")
+	if !bytes.Contains(result, []byte("\"saved\":true")) {
+		t.Fatal("restore did not report a confirmed save")
+	}
+	after, err := ledger.Snapshot()
+	if err != nil || after.Revision != before.Revision+1 ||
+		!bytes.Contains(after.Document, []byte(originalNumber)) ||
+		!bytes.Contains(after.Document, []byte("\"wait_on\":[2]")) ||
+		bytes.Contains(after.Document, []byte("\"note_history_archives\"")) {
+		t.Fatal("cross-PC restore did not preserve the exact history and current dependency")
+	}
+
+	// Start a second archival cycle. Another new PC will have no copy of
+	// that accepted segment when it makes the next capacity-bound edit.
+	run(writer, "archive-history", "1", "--apply")
+	current, err := ledger.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const spaceForEdit = 8 << 10
+	var rows struct {
+		Items []json.RawMessage
+	}
+	if err := json.Unmarshal(current.Document, &rows); err != nil {
+		t.Fatal(err)
+	}
+	row := make(map[string]json.RawMessage)
+	if err := json.Unmarshal(rows.Items[0], &row); err != nil {
+		t.Fatal(err)
+	}
+	row["note_history"] = json.RawMessage("[{\"note\":\"\"}]")
+	var pretty bytes.Buffer
+	if err := json.Indent(&pretty, wire(row), "  ", " "); err != nil {
+		t.Fatal(err)
+	}
+	payload := store.MaxDocumentBytes - spaceForEdit - pretty.Len() - 1024
+	text := strings.Repeat("x", payload)
+	row["note_history"] = json.RawMessage("[{\"note\":\"" + text + "\"}]")
+	_, err = ledger.Update(store.UpdateRequest{
+		RequestID: "new-pc-next-history-fixture", BaseRevision: current.Revision, BaseStateID: current.StateID,
+		Upserts: []json.RawMessage{wire(row)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextPC := newCache("next-pc-edit")
+	newNoteFile := filepath.Join(nextPC, "note.txt")
+	if err := os.WriteFile(newNoteFile, []byte(strings.Repeat("y", 16<<10)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run(nextPC, "edit", "1", "--note-file", newNoteFile)
+	item, err := ledger.Item(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var latest []json.RawMessage
+	if err := json.Unmarshal(item.Item, &row); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(row["note_history_archives"], &latest); err != nil || len(latest) != 2 {
+		t.Fatal("normal save in a new cache did not append one archive")
 	}
 }

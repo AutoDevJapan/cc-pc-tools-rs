@@ -42,6 +42,14 @@ fn ordinary(path: &Path, directory: bool) -> Result<()> {
     }
     Ok(())
 }
+fn present(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(fail(error)),
+    }
+}
+
 fn root(store: &Path) -> Result<PathBuf> {
     Ok(store
         .parent()
@@ -86,27 +94,62 @@ fn reference(item: &Value, value: &Value) -> Result<(String, usize)> {
     }
     Ok((file, count))
 }
-fn read_segment(store: &Path, item: &Value, value: &Value) -> Result<Vec<Value>> {
+#[derive(Deserialize)]
+struct StoredSegment {
+    domain: String,
+    todo_id: i64,
+    entries: Vec<Box<RawValue>>,
+}
+
+fn read_segment_raw(store: &Path, item: &Value, value: &Value) -> Result<Vec<Box<RawValue>>> {
     let (name, count) = reference(item, value)?;
     let folder = root(store)?;
-    ordinary(&folder, true)?;
     let path = folder.join(name);
-    ordinary(&path, false)?;
-    let bytes = crate::todo_store::read_bytes(&path).map_err(fail)?;
+    let (bytes, fetched) = if present(&path)? {
+        ordinary(&folder, true)?;
+        ordinary(&path, false)?;
+        (crate::todo_store::read_bytes(&path).map_err(fail)?, false)
+    } else {
+        // Treat a missing local replica separately from a corrupt or linked
+        // one. A successful fetch still passes the existing archive checks.
+        if present(&folder)? {
+            ordinary(&folder, true)?;
+        }
+        let expected = value["bytes"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0 && *n <= crate::todo_store::MAX_BYTES)
+            .ok_or_else(|| fail("invalid archive bytes"))?;
+        let hash = value["sha256"]
+            .as_str()
+            .ok_or_else(|| fail("invalid archive digest"))?;
+        let id = item["id"].as_i64().ok_or_else(|| fail("invalid item id"))?;
+        let bytes = crate::todo_remote::fetch_history_asset(store, id, hash, expected)
+            .map_err(fail)?
+            .ok_or_else(|| fail("archive file missing"))?;
+        (bytes, true)
+    };
     if value["bytes"].as_u64() != Some(bytes.len() as u64) || value["sha256"] != sha(&bytes) {
         return Err(fail("archive bytes differ"));
     }
-    let document: Value = serde_json::from_slice(&bytes).map_err(fail)?;
-    if document["domain"] != DOMAIN || document["todo_id"] != item["id"] {
+    let document: StoredSegment = serde_json::from_slice(&bytes).map_err(fail)?;
+    if document.domain != DOMAIN || Value::from(document.todo_id) != item["id"] {
         return Err(fail("archive document identity differs"));
     }
-    let entries = document["entries"]
-        .as_array()
-        .ok_or_else(|| fail("archive entries missing"))?;
-    if entries.len() != count {
+    if document.entries.len() != count {
         return Err(fail("archive entry count differs"));
     }
-    Ok(entries.clone())
+    if fetched {
+        publish(store, &folder, &path, &bytes)?;
+    }
+    Ok(document.entries)
+}
+
+fn read_segment(store: &Path, item: &Value, reference: &Value) -> Result<Vec<Value>> {
+    read_segment_raw(store, item, reference)?
+        .into_iter()
+        .map(|raw| serde_json::from_str(raw.get()).map_err(fail))
+        .collect()
 }
 /// Count only metadata; the board must not open every historical segment.
 pub fn archived_count(item: &Value) -> Result<usize> {
@@ -461,6 +504,65 @@ pub fn archive(store: &Path, db: &mut Value, id: i64, apply: bool) -> Result<Val
     db["items"][index] = pending.item;
     result["saved"] = json!(true);
     Ok(result)
+}
+
+/// Restore the archived JSON values through the exact-save path while the
+/// caller owns the ordinary lock. The receipt is created after the save.
+pub fn restore_exact(store: &Path, db: &Value, id: i64) -> Result<Value> {
+    let items = db["items"]
+        .as_array()
+        .ok_or_else(|| fail("invalid items"))?;
+    let mut matches = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item["id"] == id);
+    let Some((index, item)) = matches.next() else {
+        return Err(fail("item not found"));
+    };
+    if matches.next().is_some() {
+        return Err(fail("ambiguous item id"));
+    }
+    let count = archived_count(item)?;
+    inline(item)?;
+    if count == 0 {
+        return Ok(json!({"id":id,"apply":true,"saved":false,"restored_entries":0}));
+    }
+
+    // Use the pinned snapshot, not a reserialization of its f64 projection.
+    let bytes = read_previous(store)?;
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+    type RawObject<'a> = BTreeMap<String, &'a RawValue>;
+    let mut root: RawObject<'_> = serde_json::from_slice(bytes).map_err(fail)?;
+    let raw_items = root.get("items").ok_or_else(|| fail("invalid items"))?;
+    let mut rows: Vec<&RawValue> = serde_json::from_str(raw_items.get()).map_err(fail)?;
+    let raw_row = rows.get_mut(index).ok_or_else(|| fail("item not found"))?;
+    let mut row: RawObject<'_> = serde_json::from_str(raw_row.get()).map_err(fail)?;
+    if row
+        .get("id")
+        .and_then(|raw| serde_json::from_str::<i64>(raw.get()).ok())
+        != Some(id)
+    {
+        return Err(fail("snapshot item identity differs"));
+    }
+    let mut entries = Vec::new();
+    for segment in refs(item)? {
+        entries.extend(read_segment_raw(store, item, segment)?);
+    }
+    if let Some(history) = row.get("note_history") {
+        let inline: Vec<Box<RawValue>> = serde_json::from_str(history.get()).map_err(fail)?;
+        entries.extend(inline);
+    }
+    let history = serde_json::value::to_raw_value(&entries).map_err(fail)?;
+    row.remove(FIELD);
+    row.insert("note_history".into(), &history);
+    let updated_row = serde_json::value::to_raw_value(&row).map_err(fail)?;
+    *raw_row = &updated_row;
+    let updated_rows = serde_json::value::to_raw_value(&rows).map_err(fail)?;
+    root.insert("items".into(), &updated_rows);
+    let restored = serde_json::to_vec(&root).map_err(fail)?;
+    crate::todo_store::write_exact_tokens(store, &restored).map_err(|e| e.to_string())?;
+
+    Ok(json!({"id":id,"apply":true,"saved":true,"restored_entries":count}))
 }
 
 /// Reverse archival without deleting immutable segments. The normal snapshot

@@ -15,9 +15,12 @@ import (
 )
 
 type bridgeRequest struct {
-	CachePath    string `json:"cachePath"`
-	DocumentPath string `json:"documentPath"`
-	ItemID       int64  `json:"itemId,omitempty"`
+	CachePath        string `json:"cachePath"`
+	DocumentPath     string `json:"documentPath"`
+	ItemID           int64  `json:"itemId,omitempty"`
+	SHA256           string `json:"sha256,omitempty"`
+	Bytes            int64  `json:"bytes,omitempty"`
+	WantCapabilities bool   `json:"wantCapabilities,omitempty"`
 }
 
 // Decode the dispatch key before decoding the other fields. The struct
@@ -56,11 +59,14 @@ func bridgeOperation(frame json.RawMessage) (string, error) {
 }
 
 type bridgeResponse struct {
-	OK          bool         `json:"ok"`
-	Revision    uint64       `json:"revision,omitempty"`
-	Error       string       `json:"error,omitempty"`
-	CurrentNote *CurrentNote `json:"currentNote,omitempty"`
-	Version     *Version     `json:"version,omitempty"`
+	OK            bool         `json:"ok"`
+	Revision      uint64       `json:"revision,omitempty"`
+	Error         string       `json:"error,omitempty"`
+	CurrentNote   *CurrentNote `json:"currentNote,omitempty"`
+	Version       *Version     `json:"version,omitempty"`
+	CapacityCheck bool         `json:"capacityCheck,omitempty"`
+	HistoryAssets bool         `json:"historyAssets,omitempty"`
+	AssetBytes    int          `json:"assetBytes,omitempty"`
 }
 
 // Serve keeps snapshots and candidates on disk. One-shot readers use
@@ -131,7 +137,7 @@ func Serve(ctx context.Context, cfg Config, in io.Reader, out io.Writer) error {
 			if err == nil {
 				revision = session.Revision()
 			}
-		case "commit":
+		case "commit", "check-capacity":
 			if session == nil {
 				err = errors.New("todo_remote_session_required")
 				break
@@ -146,9 +152,29 @@ func Serve(ctx context.Context, cfg Config, in io.Reader, out io.Writer) error {
 				err = errors.New("todo_remote_candidate_read_failed")
 				break
 			}
-			var receipt Receipt
-			receipt, err = session.Commit(ctx, b)
-			revision = receipt.Revision
+			if op == "check-capacity" {
+				err = session.checkCandidateSize(ctx, b)
+			} else {
+				var receipt Receipt
+				receipt, err = session.Commit(ctx, b)
+				revision = receipt.Revision
+			}
+		case "history-asset":
+			if session == nil || !validHistoryAssetRequest(req) {
+				err = errors.New("todo_remote_invalid_history_request")
+				break
+			}
+			var asset []byte
+			asset, err = session.historyAsset(ctx, req.ItemID, req.SHA256, req.Bytes)
+			if err == nil {
+				if writeErr := enc.Encode(bridgeResponse{OK: true, AssetBytes: len(asset)}); writeErr != nil {
+					return errors.New("todo_remote_control_write_failed")
+				}
+				if written, writeErr := out.Write(asset); writeErr != nil || written != len(asset) {
+					return errors.New("todo_remote_control_write_failed")
+				}
+				continue
+			}
 		case "close":
 			if session != nil {
 				err = session.Close()
@@ -157,18 +183,30 @@ func Serve(ctx context.Context, cfg Config, in io.Reader, out io.Writer) error {
 		default:
 			err = errors.New("todo_remote_unknown_operation")
 		}
-		resp := bridgeResponse{OK: err == nil, Revision: revision, CurrentNote: note, Version: version}
+		resp := bridgeResponse{OK: err == nil, Revision: revision, CurrentNote: note, Version: version, CapacityCheck: op == "begin" && err == nil && req.WantCapabilities, HistoryAssets: op == "begin" && err == nil && req.WantCapabilities}
 		if err != nil {
 			resp.Error = err.Error()
 		}
 		if encodeErr := enc.Encode(resp); encodeErr != nil {
 			return errors.New("todo_remote_control_write_failed")
 		}
-		if op == "close" || op == "current-note" || op == "capacity-version" || err != nil {
+		if op == "close" || op == "current-note" || op == "capacity-version" || (err != nil && !errors.Is(err, errArchiveRequired)) {
 			return nil
 		}
 	}
 }
+func validHistoryAssetRequest(req bridgeRequest) bool {
+	if req.ItemID <= 0 || req.DocumentPath != "" || req.CachePath != "" || req.Bytes <= 0 || req.Bytes > MaxDocumentBytes || len(req.SHA256) != 64 {
+		return false
+	}
+	for _, c := range req.SHA256 {
+		if c < '0' || (c > '9' && c < 'a') || c > 'f' {
+			return false
+		}
+	}
+	return true
+}
+
 func samePath(a, b string) bool {
 	resolve := func(p string) string {
 		p = filepath.Clean(p)

@@ -204,10 +204,29 @@ func TestOversizedPCDocumentRejectsWebAndLeaseCommitAtomically(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := CommitRequest{RequestID: "lease-size-rejected", LeaseID: lease.ID, BaseRevision: before.Revision, BaseStateID: before.StateID, Upserts: []json.RawMessage{tooLarge}}
+	probe := req
+	probe.RequestID = ""
+	assertRejected(t, req.RequestID, s.CheckCommitSize(probe))
 	_, err = s.Commit(req)
 	assertRejected(t, req.RequestID, err)
 	// A rejected request did not poison idempotency or consume next_id/state.
 	req.Upserts = []json.RawMessage{json.RawMessage(`{"id":2,"note":null}`)}
+	probe = req
+	probe.RequestID = ""
+	if err := s.CheckCommitSize(probe); err != nil {
+		t.Fatalf("fitting read-only proposal rejected: %v", err)
+	}
+	if _, err := s.Item(2); !errors.Is(err, ErrNotFound) {
+		t.Fatal("size check applied the proposal")
+	}
+	if _, err := s.Operation(req.RequestID); !errors.Is(err, ErrNotFound) {
+		t.Fatal("size check allocated an operation")
+	}
+	stale := probe
+	stale.BaseRevision++
+	if err := s.CheckCommitSize(stale); err == nil {
+		t.Fatal("size check accepted a stale revision")
+	}
 	accepted, err := s.Commit(req)
 	if err != nil || accepted.Revision != before.Revision+1 {
 		t.Fatalf("corrected request failed: %v", err)

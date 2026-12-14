@@ -228,31 +228,82 @@ func (s *Session) SetOwnedHome(home string) error {
 	return nil
 }
 
+func (s *Session) historyAsset(ctx context.Context, id int64, sha string, size int64) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.healthy(); err != nil {
+		return nil, err
+	}
+	if err := s.ensureBase(); err != nil {
+		return nil, err
+	}
+	return assetio.ReadHistoryAsset(s.base.items[id], sha, size, func() ([]byte, error) {
+		return s.client.historyAsset(ctx, sha, size)
+	})
+}
+
+func (s *Session) ensureBase() error {
+	if s.base == nil {
+		base, err := parseDocument(s.canonical)
+		if err != nil {
+			return err
+		}
+		s.base = base
+	}
+	return nil
+}
+
+// projectedCommit is called with the session mutex held. The server checks
+// the indexed raw/compact/pretty sizes at the pinned revision, with no write.
+func (s *Session) projectedCommit(ctx context.Context, b []byte) (Commit, bool, error) {
+	if err := s.healthy(); err != nil {
+		return Commit{}, false, err
+	}
+	next, err := parseDocument(b)
+	if err != nil {
+		return Commit{}, false, err
+	}
+	if err := s.ensureBase(); err != nil {
+		return Commit{}, false, err
+	}
+	s.base.preserveUnchanged(next)
+	if _, err := next.bytes(); err != nil {
+		if errors.Is(err, errDocumentTooLarge) {
+			return Commit{}, false, errArchiveRequired
+		}
+		return Commit{}, false, err
+	}
+	commit, changed := s.base.diff(next)
+	if !changed {
+		return commit, false, nil
+	}
+	commit.LeaseID = s.lease.ID
+	commit.BaseRevision = s.lease.Revision
+	commit.BaseStateID = s.lease.StateID
+	if err := s.client.checkCommitSize(ctx, commit); err != nil {
+		return Commit{}, false, err
+	}
+	return commit, true, nil
+}
+
+func (s *Session) checkCandidateSize(ctx context.Context, b []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, _, err := s.projectedCommit(ctx, b)
+	return err
+}
+
 // Commit pins both the lease/revision and the source state. Uncertain network
 // outcomes never install the candidate or replay its domain edit at a new rev.
 func (s *Session) Commit(ctx context.Context, b []byte) (Receipt, error) {
 	ctx, cancelCommit := context.WithTimeout(ctx, 60*time.Second)
 	defer cancelCommit()
-	next, err := parseDocument(b)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	commit, changed, err := s.projectedCommit(ctx, b)
 	if err != nil {
 		return Receipt{}, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err = s.healthy(); err != nil {
-		return Receipt{}, err
-	}
-	if s.base == nil {
-		s.base, err = parseDocument(s.canonical)
-		if err != nil {
-			return Receipt{}, err
-		}
-	}
-	s.base.preserveUnchanged(next)
-	if _, err = next.bytes(); err != nil {
-		return Receipt{}, err
-	}
-	commit, changed := s.base.diff(next)
 	if !changed {
 		return Receipt{Revision: s.lease.Revision, StateID: s.lease.StateID}, nil
 	}

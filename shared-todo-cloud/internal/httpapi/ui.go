@@ -286,7 +286,7 @@ func (s *Server) saveTask(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	v, e := s.Store.Update(req)
+	v, e := s.Store.UpdateWithHistory(req)
 	if e != nil {
 		var code int = 500
 		message := "保存できませんでした。入力した内容を残しています。最新のタスクを開いて確認してください。"

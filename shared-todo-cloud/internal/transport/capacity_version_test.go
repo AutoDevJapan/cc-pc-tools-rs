@@ -64,15 +64,15 @@ func TestCapacityVersionServesOnlyOneBoundMetadataRead(t *testing.T) {
 		},
 	}
 	invalid := map[string]string{
-		"missing revision": fmt.Sprintf("{\"stateId\":%q}", state),
-		"null revision": strings.Replace(good, "9007199254740993", "null", 1),
-		"string revision": strings.Replace(good, "9007199254740993", "\"9007199254740993\"", 1),
-		"wrong case": strings.Replace(good, "\"revision\"", "\"Revision\"", 1),
-		"duplicate revision": strings.Replace(good, "\"revision\":", "\"revision\":0,\"revision\":", 1),
-		"wide revision": strings.Replace(good, "9007199254740993", "18446744073709551616", 1),
+		"missing revision":                   fmt.Sprintf("{\"stateId\":%q}", state),
+		"null revision":                      strings.Replace(good, "9007199254740993", "null", 1),
+		"string revision":                    strings.Replace(good, "9007199254740993", "\"9007199254740993\"", 1),
+		"wrong case":                         strings.Replace(good, "\"revision\"", "\"Revision\"", 1),
+		"duplicate revision":                 strings.Replace(good, "\"revision\":", "\"revision\":0,\"revision\":", 1),
+		"wide revision":                      strings.Replace(good, "9007199254740993", "18446744073709551616", 1),
 		"old version without state identity": "{\"revision\":1}",
-		"mangled state identity": strings.Replace(good, state, "not-a-digest", 1),
-		"additional object": good + "{}",
+		"mangled state identity":             strings.Replace(good, state, "not-a-digest", 1),
+		"additional object":                  good + "{}",
 	}
 	for name, body := range invalid {
 		tests = append(tests, testCase{name: name, body: body, response: "{\"ok\":false,\"error\":\"todo_remote_invalid_response\"}\n", calls: 1})

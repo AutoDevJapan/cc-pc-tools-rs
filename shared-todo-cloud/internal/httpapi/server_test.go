@@ -379,3 +379,112 @@ func TestOutOfRangePaginationIsRejectedBeforeIntegerNarrowing(t *testing.T) {
 		t.Fatal("oversized history offset accepted")
 	}
 }
+
+func TestBrowserSaveAtCapacityArchivesInTheSameTransaction(t *testing.T) {
+	ledger, err := store.Open(filepath.Join(t.TempDir(), "ledger.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ledger.Close() })
+	server, err := New(ledger, Config{AdminToken: testAdmin, SyncToken: testSync, PublicURL: testOrigin, SecureCookies: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	note := strings.Repeat("x", store.MaxDocumentBytes-(8<<10))
+	row := map[string]any{
+		"id": 1, "title": "before", "note": "current", "status": "todo",
+		"wait_on": []int{2}, "jobs": []string{"fixture-worker"}, "owner_reply_id": "fixture-answer",
+		"note_history": []any{map[string]any{"note": note, "decimal": json.RawMessage("0.10000000000000001")}, "duplicate", "duplicate"},
+	}
+	_, err = ledger.Update(store.UpdateRequest{RequestID: "browser-capacity-seed", Upserts: []json.RawMessage{raw(row)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := ledger.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := authenticated(t, server)
+	edit := strings.Repeat("y", 16<<10)
+	form := url.Values{
+		"csrf": {server.csrf(owner.Value)}, "request_id": {"browser-capacity-edit"}, "revision": {fmt.Sprint(snap.Revision)},
+		"id": {"1"}, "title": {"after"}, "note": {edit}, "status": {"todo"},
+	}
+	response := perform(server, http.MethodPost, "/tasks", form.Encode(), "", owner, testOrigin)
+	if response.Code != http.StatusSeeOther {
+		t.Fatalf("capacity-bound browser save returned %d", response.Code)
+	}
+	result, err := ledger.Item(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Revision != snap.Revision+1 {
+		t.Fatal("browser save wrote more than one revision")
+	}
+	fields := object(result.Item)
+	if text(fields["note"]) != edit || string(fields["wait_on"]) != "[2]" ||
+		text(fields["owner_reply_id"]) != "fixture-answer" || string(fields["jobs"]) != "[\"fixture-worker\"]" {
+		t.Fatal("browser save changed the draft or retained fields")
+	}
+	var refs []json.RawMessage
+	if err := json.Unmarshal(fields["note_history_archives"], &refs); err != nil || len(refs) != 1 {
+		t.Fatal("expected one immutable archive")
+	}
+	ref := object(refs[0])
+	asset, err := ledger.Asset(text(ref["sha256"]))
+	sum := sha256.Sum256(asset.Bytes)
+	if err != nil || text(ref["sha256"]) != hex.EncodeToString(sum[:]) ||
+		!bytes.Contains(asset.Bytes, []byte("0.10000000000000001")) ||
+		bytes.Count(asset.Bytes, []byte("\"duplicate\"")) != 2 ||
+		!bytes.Contains(asset.Bytes, []byte("\"note\":\"current\"")) {
+		t.Fatal("browser archive bytes or order markers differ")
+	}
+	replay := perform(server, http.MethodPost, "/tasks", form.Encode(), "", owner, testOrigin)
+	afterReplay, err := ledger.Snapshot()
+	if replay.Code != http.StatusSeeOther || err != nil || afterReplay.Revision != result.Revision {
+		t.Fatal("replaying the original operation wrote again")
+	}
+}
+
+func TestBrowserCapacityRejectionRetainsDraftAndUnchangedLedger(t *testing.T) {
+	ledger, err := store.Open(filepath.Join(t.TempDir(), "ledger.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ledger.Close() })
+	server, err := New(ledger, Config{AdminToken: testAdmin, SyncToken: testSync, PublicURL: testOrigin, SecureCookies: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bulk := strings.Repeat("z", store.MaxDocumentBytes-4096)
+	_, err = ledger.Update(store.UpdateRequest{
+		RequestID: "active-fields-seed",
+		Upserts: []json.RawMessage{
+			raw(map[string]any{"id": 1, "title": "before", "note": "latest", "status": "todo", "unknown_active": bulk}),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := ledger.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := authenticated(t, server)
+	form := url.Values{
+		"csrf": {server.csrf(owner.Value)}, "request_id": {"oversize-draft"}, "revision": {fmt.Sprint(before.Revision)},
+		"id": {"1"}, "title": {"retained draft"}, "note": {strings.Repeat("y", 8<<10)}, "status": {"todo"},
+	}
+	response := perform(server, http.MethodPost, "/tasks", form.Encode(), "", owner, testOrigin)
+	if response.Code != http.StatusRequestEntityTooLarge || !strings.Contains(response.Body.String(), "retained draft") {
+		t.Fatal("an unsavable draft did not retain the edit")
+	}
+	after, err := ledger.Snapshot()
+	if err != nil || after.Revision != before.Revision || after.StateID != before.StateID ||
+		!bytes.Equal(after.Document, before.Document) {
+		t.Fatal("rejected browser save changed the ledger")
+	}
+	if _, err := ledger.Operation("oversize-draft"); err == nil {
+		t.Fatal("rejected browser save allocated an operation receipt")
+	}
+}

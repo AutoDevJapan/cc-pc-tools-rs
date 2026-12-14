@@ -64,17 +64,90 @@ fn encode(db: &Value) -> Result<Vec<u8>, Error> {
 
 /// Explicit restoration must fit in full, without immediately archiving it again.
 pub fn write_exact(path: &Path, db: &Value) -> Result<(), Error> {
-    let bytes = encode(db)?;
+    write_exact_bytes(path, &encode(db)?)
+}
+
+fn write_exact_bytes(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     check_size(bytes.len())?;
-    write_encoded(path, &bytes)
+    match write_encoded(path, bytes) {
+        Err(Error::Io(e)) if crate::todo_remote::archive_required(&e) => Err(Error::TooLarge),
+        result => result,
+    }
+}
+
+/// The tokens come from serde_json serialization with verified RawValue
+/// fragments. Change only inter-token whitespace to the store's one-space form.
+pub(crate) fn write_exact_tokens(path: &Path, tokens: &[u8]) -> Result<(), Error> {
+    let mut bytes = Vec::with_capacity(tokens.len().min(MAX_BYTES));
+    let mut input = tokens.iter().copied().peekable();
+    let (mut depth, mut previous) = (0, 0);
+    let (mut quoted, mut escaped) = (false, false);
+    let whitespace = |ch: u8| matches!(ch, b' ' | b'\n' | b'\r' | b'\t');
+    let newline = |bytes: &mut Vec<u8>, depth: usize| {
+        bytes.push(b'\n');
+        bytes.resize(bytes.len() + depth, b' ');
+    };
+    while let Some(ch) = input.next() {
+        if quoted {
+            bytes.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == b'\\' {
+                escaped = true;
+            } else if ch == b'"' {
+                quoted = false;
+            }
+        } else if whitespace(ch) {
+            continue;
+        } else {
+            match ch {
+                b'{' | b'[' => {
+                    bytes.push(ch);
+                    depth += 1;
+                    while input.peek().is_some_and(|next| whitespace(*next)) {
+                        input.next();
+                    }
+                    let close = if ch == b'{' { b'}' } else { b']' };
+                    if input.peek() != Some(&close) {
+                        newline(&mut bytes, depth);
+                    }
+                }
+                b'}' | b']' => {
+                    depth -= 1;
+                    let open = if ch == b'}' { b'{' } else { b'[' };
+                    if previous != open {
+                        newline(&mut bytes, depth);
+                    }
+                    bytes.push(ch);
+                }
+                b',' => {
+                    bytes.push(ch);
+                    newline(&mut bytes, depth);
+                }
+                b':' => bytes.extend_from_slice(b": "),
+                _ => {
+                    bytes.push(ch);
+                    quoted = ch == b'"';
+                }
+            }
+        }
+        previous = ch;
+        if bytes.len() > MAX_BYTES {
+            return Err(Error::TooLarge);
+        }
+    }
+    write_exact_bytes(path, &bytes)
 }
 
 fn write_with_limit<'a>(path: &Path, db: &'a Value, limit: usize) -> Result<Cow<'a, Value>, Error> {
     // Match todo.exe's UTF-8, LF, one-space indent and lack of a final newline.
     let mut bytes = encode(db)?;
     if bytes.len() <= limit {
-        write_encoded(path, &bytes)?;
-        return Ok(Cow::Borrowed(db));
+        match write_encoded(path, &bytes) {
+            Ok(()) => return Ok(Cow::Borrowed(db)),
+            Err(Error::Io(e)) if crate::todo_remote::archive_required(&e) => {}
+            Err(e) => return Err(e),
+        }
     }
     crate::todo_remote::require_guard_for_archive(path).map_err(Error::Io)?;
     // Clone only at the ceiling. The caller's canonical input is never truncated.
@@ -104,6 +177,7 @@ fn write_with_limit<'a>(path: &Path, db: &'a Value, limit: usize) -> Result<Cow<
     candidates.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
     let goal = limit - limit / 16;
     let mut pending = Vec::new();
+    let mut cloud_size_checked = false;
     for (index, _) in candidates {
         let item = &compacted["items"][index];
         if db["items"]
@@ -129,11 +203,18 @@ fn write_with_limit<'a>(path: &Path, db: &'a Value, limit: usize) -> Result<Cow<
         }
         bytes = next;
         pending.push(plan);
-        if bytes.len() <= goal {
+        if bytes.len() <= goal
+            && crate::todo_remote::candidate_fits(path, &bytes).map_err(Error::Io)?
+        {
+            cloud_size_checked = true;
             break;
         }
     }
-    if bytes.len() > limit {
+    if pending.is_empty()
+        || bytes.len() > limit
+        || (!cloud_size_checked
+            && !crate::todo_remote::candidate_fits(path, &bytes).map_err(Error::Io)?)
+    {
         return Err(Error::TooLarge);
     }
     // No archives are published for an irreducibly oversized active snapshot.
@@ -141,7 +222,7 @@ fn write_with_limit<'a>(path: &Path, db: &'a Value, limit: usize) -> Result<Cow<
     for plan in pending {
         plan.publish(path).map_err(Error::History)?;
     }
-    write_encoded(path, &bytes)?;
+    write_exact_bytes(path, &bytes)?;
     Ok(Cow::Owned(compacted))
 }
 

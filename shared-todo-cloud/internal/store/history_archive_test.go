@@ -455,46 +455,158 @@ func TestBrowserArchivePrefersOneCompleteReduction(t *testing.T) {
 }
 
 func TestFittingBrowserArchivePairMatchesExhaustiveSearch(t *testing.T) {
-	tests := [][][2]int64{
-		{{-124, 20}, {42, -21}, {8, -4}, {-2, 9}},
-		{{-6, -8}, {-2, -1}},
-		{{-20, 40}, {-10, 40}, {8, -50}, {22, -70}, {9, -31}},
-		{{-10, 0}, {-10, 0}, {-15, 0}, {10, -1}, {-15, 10}},
+	type delta struct{ raw, pretty, compact int64 }
+	tests := [][]delta{
+		{{-124, 20, -50}, {42, -21, 10}, {8, -4, -2}, {-2, 9, 6}},
+		{{-6, -8, -5}, {-2, -1, 4}},
+		{{-20, 40, -20}, {-10, 40, -5}, {8, -50, 20}, {22, -70, 1}, {9, -31, -2}},
+		{{-10, 0, 0}, {-10, 0, 0}, {-15, 0, 0}, {10, -1, 0}, {-15, 10, 0}},
+		{{0, -2, -10}, {0, -2, -10}},
 	}
+	checked := 0
 	for _, changes := range tests {
 		archives := make([]browserArchiveOption, len(changes))
 		for i, change := range changes {
 			archives[i] = browserArchiveOption{
 				original: rawItem{id: int64(i + 1)},
 				archiveSizeChange: archiveSizeChange{
-					before: documentSize{Count: 1, Raw: 200, Compact: 20, Pretty: 200},
-					after:  documentSize{Count: 1, Raw: uint64(200 + change[0]), Compact: 20, Pretty: uint64(200 + change[1])},
+					before: documentSize{Count: 1, Raw: 200, Pretty: 200, Compact: 100},
+					after:  documentSize{Count: 1, Raw: uint64(200 + change.raw), Pretty: uint64(200 + change.pretty), Compact: uint64(100 + change.compact)},
 				},
 			}
 		}
 		for raw := int64(-25); raw <= 25; raw++ {
 			for pretty := int64(-25); pretty <= 25; pretty++ {
-				size := documentSize{Count: uint64(len(archives)), Raw: uint64(MaxDocumentBytes + raw), Compact: MaxDocumentBytes - 1000, Pretty: uint64(MaxDocumentBytes + pretty)}
-				want := false
-				for i, first := range changes {
-					for _, second := range changes[i+1:] {
-						want = want || (raw+first[0]+second[0] <= 0 && pretty+first[1]+second[1] <= 0)
+				for compact := int64(-25); compact <= 25; compact++ {
+					size := documentSize{Count: uint64(len(archives)), Raw: uint64(MaxDocumentBytes + raw), Pretty: uint64(MaxDocumentBytes + pretty), Compact: uint64(MaxDocumentBytes + compact)}
+					fits := func(a, b delta) bool {
+						return raw+a.raw+b.raw <= 0 && pretty+a.pretty+b.pretty <= 0 && compact+a.compact+b.compact <= 0
 					}
-				}
-				got, err := fittingBrowserArchivePair(size, archives)
-				if err != nil || (len(got) != 0) != want {
-					t.Fatalf("pair search mismatch for %v at offsets (%d, %d): %v", changes, raw, pretty, err)
-				}
-				if len(got) != 0 {
-					if len(got) != 2 || got[0].original.id == got[1].original.id {
-						t.Fatal("pair repeated one ToDo")
+					want := false
+					for i, first := range changes {
+						for _, second := range changes[i+1:] {
+							want = want || fits(first, second)
+						}
 					}
-					a, b := changes[got[0].original.id-1], changes[got[1].original.id-1]
-					if raw+a[0]+b[0] > 0 || pretty+a[1]+b[1] > 0 {
-						t.Fatal("returned pair exceeds the cap")
+					got, err := fittingBrowserArchivePair(size, archives)
+					if err != nil || (len(got) != 0) != want {
+						t.Fatalf("pair search mismatch for %v at offsets (%d, %d, %d): %v", changes, raw, pretty, compact, err)
 					}
+					if want && (len(got) != 2 || got[0].original.id == got[1].original.id ||
+						!fits(changes[got[0].original.id-1], changes[got[1].original.id-1])) {
+						t.Fatalf("invalid pair for %v at offsets (%d, %d, %d): %v", changes, raw, pretty, compact, got)
+					}
+					checked++
 				}
 			}
 		}
 	}
+	t.Logf("compared %d inputs against all distinct pairs across three byte limits", checked)
+}
+
+func TestBrowserArchiveSkipsLegacyNullDuringPairPlanning(t *testing.T) {
+	s, _ := stateFixture(t)
+	before := json.RawMessage(`{"id":1,"title":"before"}`)
+	a := json.RawMessage(`{"id":2,"note_history":["` + strings.Repeat("a", 900) + `"]}`)
+	b := json.RawMessage(`{"id":3,"note_history":["` + strings.Repeat("b", 900) + `"]}`)
+	legacy := json.RawMessage(`{ "note_history" : null, "id" : 4, "note" : "keep verbatim" }`)
+	archivedA, digestA := archivedBrowserFixture(t, a)
+	archivedB, digestB := archivedBrowserFixture(t, b)
+
+	padding, err := object(browserArchivePadding(t, before, a, b, legacy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawPadding string
+	if err := json.Unmarshal(padding["padding"], &rawPadding); err != nil || len(rawPadding) == 0 {
+		t.Fatalf("invalid fixture padding: %v", err)
+	}
+	padding["padding"], err = json.Marshal(rawPadding[1:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	filler := encodeObject(padding)
+	sizeWith := func(edit, rowA, rowB json.RawMessage) documentSize {
+		t.Helper()
+		doc := encodeObject(map[string]json.RawMessage{
+			"next_id": json.RawMessage("6"),
+			"items":   encodeArray([]json.RawMessage{edit, rowA, rowB, legacy, filler}),
+		})
+		size, err := measureJSON(doc, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return size
+	}
+	const wantPretty = 67108553
+	filled := sizeWith(before, archivedA, archivedB)
+	if filled.Pretty >= wantPretty {
+		t.Fatalf("fixture lacks room for the intended edit: %d", filled.Pretty)
+	}
+	edit := json.RawMessage(`{"id":1,"title":"before` + strings.Repeat("x", wantPretty-int(filled.Pretty)) + `"}`)
+	if sizeWith(edit, archivedA, b).fits() || sizeWith(edit, a, archivedB).fits() || !sizeWith(edit, archivedA, archivedB).fits() {
+		t.Fatal("fixture requires both archives and can fit them together")
+	}
+	seed, err := s.Update(UpdateRequest{RequestID: "null-pair-seed", Upserts: []json.RawMessage{before, a, b, legacy, filler}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := UpdateRequest{RequestID: "null-pair-edit", BaseRevision: seed.Revision, BaseStateID: seed.StateID, Upserts: []json.RawMessage{edit}}
+	got, err := s.UpdateWithHistory(req)
+	if err != nil || got.Revision != seed.Revision+1 || got.Upserts != 3 {
+		t.Fatalf("expected an edit and two archives at %d pretty bytes: %+v, %v", wantPretty, got, err)
+	}
+	for i, expected := range []json.RawMessage{edit, archivedA, archivedB, legacy, filler} {
+		actual, err := s.Item(int64(i + 1))
+		if err != nil || !bytes.Equal(actual.Item, expected) {
+			t.Fatalf("row %d differs: %v", i+1, err)
+		}
+	}
+	for _, sha := range []string{digestA, digestB} {
+		if asset, err := s.Asset(sha); err != nil || digest(asset.Bytes) != sha {
+			t.Fatalf("selected archive missing: %v", err)
+		}
+	}
+	result, err := s.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	actual, err := measureJSON(result.Document, 0)
+	if err != nil || actual.Pretty != wantPretty {
+		t.Fatalf("persisted fixture size differs: %+v, %v", actual, err)
+	}
+	t.Logf("legacy null kept verbatim: pretty=%d, revision %d -> %d", actual.Pretty, seed.Revision, got.Revision)
+}
+
+func TestFittingBrowserArchivePairKeepsCompactAlternatives(t *testing.T) {
+	changes := [][3]int64{{-40, -40, 30}, {-40, -5, 5}, {-20, -35, 0}}
+	archives := make([]browserArchiveOption, len(changes))
+	for i, change := range changes {
+		archives[i] = browserArchiveOption{
+			original: rawItem{id: int64(i + 1)},
+			archiveSizeChange: archiveSizeChange{
+				before: documentSize{Count: 1, Raw: 400, Pretty: 400, Compact: 200},
+				after:  documentSize{Count: 1, Raw: uint64(400 + change[0]), Pretty: uint64(400 + change[1]), Compact: uint64(200 + change[2])},
+			},
+		}
+	}
+	size := documentSize{Count: 3, Raw: MaxDocumentBytes + 50, Pretty: MaxDocumentBytes + 30, Compact: MaxDocumentBytes - 10}
+	selected, err := fittingBrowserArchivePair(size, archives)
+	if err != nil || len(selected) != 2 {
+		t.Fatalf("expected B and C to fit after A exceeds compact: %+v, %v", selected, err)
+	}
+	first, second := selected[0].original.id, selected[1].original.id
+	if (first != 2 || second != 3) && (first != 3 || second != 2) {
+		t.Fatalf("expected the distinct B and C assets, got %d and %d", first, second)
+	}
+	for _, candidate := range selected {
+		size, err = candidate.project(size)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !size.fits() || size.Raw != MaxDocumentBytes-10 || size.Pretty != MaxDocumentBytes-10 || size.Compact != MaxDocumentBytes-5 {
+		t.Fatalf("unexpected proposed sizes: %+v", size)
+	}
+	t.Logf("B+C fits: raw=%d pretty=%d compact=%d", size.Raw, size.Pretty, size.Compact)
 }

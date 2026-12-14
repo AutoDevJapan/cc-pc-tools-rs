@@ -1,10 +1,13 @@
 package store
 
 import (
+	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"sort"
 	"strconv"
 
@@ -27,15 +30,18 @@ func compactBrowserUpdate(tx *bolt.Tx, items []rawItem, deletes []int64, meta []
 	planned := make(map[int64]int, len(items))
 	skip := make(map[int64]bool, len(items)+len(deletes))
 	var candidates []historyCandidate
-	consider := func(item rawItem) {
-		if history := item.fields["note_history"]; len(history) > 2 {
+	consider := func(item rawItem, history json.RawMessage) {
+		// Older rows may explicitly store null instead of an empty history.
+		// Leave those rows intact. Non-null malformed histories are still
+		// rejected by the planner.
+		if len(history) > 2 && !bytes.Equal(bytes.TrimSpace(history), []byte("null")) {
 			candidates = append(candidates, historyCandidate{item: item, size: len(history)})
 		}
 	}
 	for i, item := range items {
 		planned[item.id] = i
 		skip[item.id] = true
-		consider(item)
+		consider(item, item.fields["note_history"])
 	}
 	for _, id := range deletes {
 		skip[id] = true
@@ -53,11 +59,7 @@ func compactBrowserUpdate(tx *bolt.Tx, items []rawItem, deletes []int64, meta []
 		}
 		// Retain only the size and bbolt's immutable row until that item is
 		// selected. Other items are never re-encoded or written.
-		if history := fields["note_history"]; len(history) > 2 {
-			candidates = append(candidates, historyCandidate{
-				item: rawItem{id: id, raw: value}, size: len(history),
-			})
-		}
+		consider(rawItem{id: id, raw: value}, fields["note_history"])
 		return nil
 	}); err != nil {
 		return nil, err
@@ -174,48 +176,84 @@ func selectBrowserArchives(size documentSize, archives []browserArchiveOption) (
 }
 
 type archiveDelta struct {
-	index       int
-	raw, pretty int64
+	index                int
+	raw, compact, pretty int64
 }
 
-// Search every possible pair in O(n log n). As the first archive's raw
-// delta decreases, a growing prefix of the raw-ordered candidates can fit
-// alongside it. Keep the two best pretty deltas in that prefix so an
-// archive cannot pair with itself. Raw bounds compact, but use the same
-// full-size check as a single archive before accepting any pair.
+// Positions are one-based so a zero-value prefix has no partners. Keep the
+// two smallest pretty deltas, with distinct positions to exclude self-pairs.
+type archivePartners struct {
+	first, second int
+}
+
+func (p *archivePartners) add(pos int, deltas []archiveDelta) {
+	if pos == 0 || pos == p.first || pos == p.second {
+		return
+	}
+	pretty := deltas[pos-1].pretty
+	if p.first == 0 || pretty < deltas[p.first-1].pretty {
+		p.first, p.second = pos, p.first
+	} else if p.second == 0 || pretty < deltas[p.second-1].pretty {
+		p.second = pos
+	}
+}
+
+// Search in O(n log n) time and O(n) space. Sweep the raw budget from the
+// largest delta to the smallest. A Fenwick tree over sorted compact deltas
+// supplies the best pretty partners in each eligible compact prefix.
 func fittingBrowserArchivePair(size documentSize, archives []browserArchiveOption) ([]browserArchiveOption, error) {
 	if len(archives) < 2 {
 		return nil, nil
 	}
 	deltas := make([]archiveDelta, len(archives))
+	compactValues := make([]int64, len(archives))
 	for i, archive := range archives {
 		// Measured rows are bounded by the document/request byte limit and
 		// the JSON nesting limit, so a pair's signed delta fits in int64.
-		deltas[i] = archiveDelta{i, int64(archive.after.Raw) - int64(archive.before.Raw),
-			int64(archive.after.Pretty) - int64(archive.before.Pretty)}
+		deltas[i] = archiveDelta{
+			index:   i,
+			raw:     int64(archive.after.Raw) - int64(archive.before.Raw),
+			compact: int64(archive.after.Compact) - int64(archive.before.Compact),
+			pretty:  int64(archive.after.Pretty) - int64(archive.before.Pretty),
+		}
+		compactValues[i] = deltas[i].compact
 	}
-	sort.SliceStable(deltas, func(i, j int) bool { return deltas[i].raw < deltas[j].raw })
+	slices.SortFunc(deltas, func(a, b archiveDelta) int {
+		if order := cmp.Compare(a.raw, b.raw); order != 0 {
+			return order
+		}
+		return cmp.Compare(a.index, b.index)
+	})
+	slices.Sort(compactValues)
+	compactValues = slices.Compact(compactValues)
+	tree := make([]archivePartners, len(compactValues)+1)
 
-	best, second, prefix := -1, -1, 0
+	prefix := 0
 	for i := len(deltas) - 1; i >= 0; i-- {
 		first := deltas[i]
 		for prefix < len(deltas) && fitsWithDelta(size.Raw, first.raw+deltas[prefix].raw) {
-			switch {
-			case best < 0 || deltas[prefix].pretty < deltas[best].pretty:
-				best, second = prefix, best
-			case second < 0 || deltas[prefix].pretty < deltas[second].pretty:
-				second = prefix
+			rank, _ := slices.BinarySearch(compactValues, deltas[prefix].compact)
+			for j := rank + 1; j < len(tree); j += j & -j {
+				tree[j].add(prefix+1, deltas)
 			}
 			prefix++
 		}
-		partner := best
-		if partner == i {
-			partner = second
+		compactPrefix := sort.Search(len(compactValues), func(j int) bool {
+			return !fitsWithDelta(size.Compact, first.compact+compactValues[j])
+		})
+		var best archivePartners
+		for j := compactPrefix; j > 0; j -= j & -j {
+			best.add(tree[j].first, deltas)
+			best.add(tree[j].second, deltas)
 		}
-		if partner < 0 || !fitsWithDelta(size.Pretty, first.pretty+deltas[partner].pretty) {
+		partner := best.first
+		if partner == i+1 {
+			partner = best.second
+		}
+		if partner == 0 || !fitsWithDelta(size.Pretty, first.pretty+deltas[partner-1].pretty) {
 			continue
 		}
-		left, right := &archives[first.index], &archives[deltas[partner].index]
+		left, right := &archives[first.index], &archives[deltas[partner-1].index]
 		next, err := left.project(size)
 		if err != nil {
 			return nil, err
@@ -286,7 +324,7 @@ func planBrowserArchive(item rawItem) (*browserArchive, error) {
 	if err != nil {
 		return nil, err
 	}
-	if after.Raw >= before.Raw && after.Pretty >= before.Pretty {
+	if after.Raw >= before.Raw && after.Compact >= before.Compact && after.Pretty >= before.Pretty {
 		return nil, nil
 	}
 	return &browserArchive{

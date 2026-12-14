@@ -29,19 +29,28 @@ func publishUnslopHistoryCollection(result *askChildResult, observed *unslopHist
 	}
 }
 
+// A validated operation still needs the same held root and the complete
+// process count from main's strict Job collector.
+func askStrictJobResultComplete(result askChildResult, root askNativeProcess) bool {
+	return result.Started && result.Assigned && result.WaitVerified && result.Reaped &&
+		!result.TimedOut && result.Exit == 0 && result.CollectionTotalKnown &&
+		result.CollectionTotal > 0 && result.CollectionObserved == result.CollectionTotal &&
+		result.CollectionSignalled == result.CollectionObserved &&
+		root.PID != 0 && root.Creation != 0 &&
+		result.CollectionRootPID == root.PID && result.CollectionRootCreation == root.Creation
+}
+
 // A completed exchange alone is never sufficient. Require the native root
 // generation and the full strict Job observation from this same child result.
 func unslopHistoryChildComplete(result askChildResult) bool {
-	if !result.Started || !result.Assigned || !result.WaitVerified || !result.Reaped ||
-		result.TimedOut || result.Exit != 0 || result.CollectionReason != "history_job_collected" ||
-		!result.CollectionTotalKnown || result.CollectionTotal == 0 ||
-		result.CollectionObserved != result.CollectionTotal || result.CollectionSignalled != result.CollectionObserved ||
-		result.CollectionRootPID == 0 || result.CollectionRootCreation == 0 || result.Capture == nil {
+	capture := result.Capture
+	if result.CollectionReason != "history_job_collected" || capture == nil ||
+		capture.NativeProcess == nil || !askStrictJobResultComplete(result, *capture.NativeProcess) {
 		return false
 	}
-	capture := result.Capture
-	stdin:=capture.historyStdin
-	return stdin.CopyStarted && stdin.CopyFinished && !stdin.CopyFailed && stdin.CloseAttempted && stdin.CloseCompleted && !stdin.CloseFailed && !stdin.ReaderCloseFailed && capture.Complete && !capture.Overflow && capture.protocolReason == "history_protocol_complete" && capture.protocolWritesComplete && !capture.protocolWriteFailed && !capture.protocolIOFailed &&
-		capture.NativeProcess != nil && capture.NativeProcess.PID == result.CollectionRootPID &&
-		capture.NativeProcess.Creation == result.CollectionRootCreation
+	stdin := capture.historyStdin
+	return stdin.CopyStarted && stdin.CopyFinished && !stdin.CopyFailed && stdin.CloseAttempted &&
+		stdin.CloseCompleted && !stdin.CloseFailed && !stdin.ReaderCloseFailed && capture.Complete &&
+		!capture.Overflow && capture.protocolReason == "history_protocol_complete" &&
+		capture.protocolWritesComplete && !capture.protocolWriteFailed && !capture.protocolIOFailed
 }

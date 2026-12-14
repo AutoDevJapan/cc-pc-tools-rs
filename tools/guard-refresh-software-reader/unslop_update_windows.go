@@ -252,6 +252,9 @@ type unslopBuildInvocation struct {
 	Started, Assigned, WaitVerified, Reaped, TimedOut bool
 	Exit                                              int
 	CargoJSON                                         []byte
+
+	// The same worker's root is bound by the retained session before ACK.
+	ProducerRoot askNativeProcess
 }
 
 type unslopProcessIdentity struct {
@@ -265,7 +268,13 @@ type unslopProducerSession interface {
 	After(context.Context) (unslopCapturedInputs, error)
 	WithArtifact(func([]byte, softwareIdentity) bool) bool
 	Acknowledge(context.Context) error
+	AwaitCompletion(context.Context) (unslopProducerCompletion, error)
 	Close() error
+}
+
+type unslopProducerCompletion struct {
+	ACKReceived bool
+	Child       askChildResult
 }
 
 type unslopCaptureReceipt struct {
@@ -289,8 +298,11 @@ type unslopCaptureAccess struct {
 }
 
 type unslopPendingCapture interface {
+	Seal(unslopCaptureReceipt) error
 	Commit(context.Context) error
+	Published() bool
 	Abort() error
+	Close() error
 }
 
 type unslopCaptureResult struct {
@@ -299,6 +311,7 @@ type unslopCaptureResult struct {
 	Receipt           *unslopCaptureReceipt `json:"receipt,omitempty"`
 	DataAccessGranted bool                  `json:"data_access_granted"`
 	UpdatePerformed   bool                  `json:"update_performed"`
+	ReceiptPublished  bool                  `json:"receipt_published"`
 }
 
 func unslopCaptureCommand() []string {
@@ -341,7 +354,8 @@ func captureUnslopRelease(ctx context.Context, access unslopCaptureAccess) (resu
 	defer clear(built.CargoJSON)
 	defer clear(built.CargoStream)
 	command, _ := json.Marshal(unslopCaptureCommand())
-	processBound := built.NativeProcess != nil && built.NativeProcess.PID != 0 && built.NativeProcess.Created != 0
+	processBound := built.NativeProcess != nil && built.NativeProcess.PID != 0 && built.NativeProcess.Created != 0 &&
+		built.ProducerRoot.PID != 0 && built.ProducerRoot.Creation != 0
 	if err != nil || ctx.Err() != nil || !processBound || built.ToolCallID != nil || !unslopHex(built.CargoJSONSHA, 64) || !unslopHex(built.CargoStreamSHA, 64) || built.CommandSHA != digest(command) || !built.Started || !built.Assigned || !built.WaitVerified || !built.Reaped || built.TimedOut || built.Exit != 0 {
 		result.Reason = "capture_producer_failed_or_uncollected"
 		return
@@ -359,10 +373,18 @@ func captureUnslopRelease(ctx context.Context, access unslopCaptureAccess) (resu
 		return
 	}
 	var pending unslopPendingCapture
-	committed := false
 	defer func() {
-		if pending != nil && !committed && pending.Abort() != nil {
+		if pending == nil {
+			return
+		}
+		result.ReceiptPublished = pending.Published()
+		if !result.ReceiptPublished && pending.Abort() != nil {
 			result.Reason = "capture_pending_preserved"
+		}
+		if pending.Close() != nil {
+			result.Qualified = false
+			result.Receipt = nil
+			result.Reason = "capture_export_close_failed"
 		}
 	}()
 	var receipt unslopCaptureReceipt
@@ -373,12 +395,8 @@ func captureUnslopRelease(ctx context.Context, access unslopCaptureAccess) (resu
 		if callbacks != 1 || ctx.Err() != nil || len(raw) == 0 || len(raw) > 32<<20 || !unslopCompleteIdentity(id) {
 			return false
 		}
-		if session.Acknowledge(ctx) != nil || ctx.Err() != nil {
-			result.Reason = "capture_ack_failed"
-			return false
-		}
 		process := *built.NativeProcess
-		receipt = unslopCaptureReceipt{Domain: unslopCaptureDomain, Source: unslopCaptureSource, InstalledTarget: unslopInstalledPath, Namespace: unslopCaptureRoot, InputManifestSHA: manifest, CandidateSHA: digest(raw), CargoJSONSHA: built.CargoJSONSHA, ToolCallID: built.ToolCallID, NativeProcess: &process, CommandSHA: built.CommandSHA, CandidateIdentity: id, Bytes: len(raw), CompleteCompiledInputs: true, ProducerAcknowledged: true, ProducerReaped: true}
+		receipt = unslopCaptureReceipt{Domain: unslopCaptureDomain, Source: unslopCaptureSource, InstalledTarget: unslopInstalledPath, Namespace: unslopCaptureRoot, InputManifestSHA: manifest, CandidateSHA: digest(raw), CargoJSONSHA: built.CargoJSONSHA, ToolCallID: built.ToolCallID, NativeProcess: &process, CommandSHA: built.CommandSHA, CandidateIdentity: id, Bytes: len(raw), CompleteCompiledInputs: true}
 		receipt.CargoStreamSHA = built.CargoStreamSHA
 		var e error
 		pending, e = access.stage(ctx, receipt, raw)
@@ -386,6 +404,20 @@ func captureUnslopRelease(ctx context.Context, access unslopCaptureAccess) (resu
 			result.Reason = "capture_pending_failed_preserved"
 			return false
 		}
+		if ctx.Err() != nil || session.Acknowledge(ctx) != nil || ctx.Err() != nil {
+			result.Reason = "capture_ack_failed"
+			return false
+		}
+		completed, err := session.AwaitCompletion(ctx)
+		child := completed.Child
+		if err != nil || ctx.Err() != nil || !completed.ACKReceived ||
+			!askStrictJobResultComplete(child, built.ProducerRoot) ||
+			!child.ResultStdoutComplete || !child.ResultStderrComplete {
+			result.Reason = "capture_producer_ack_or_exit_unverified"
+			return false
+		}
+		receipt.ProducerAcknowledged = true
+		receipt.ProducerReaped = true
 		return true
 	})
 	if !pinned || callbacks != 1 || pending == nil || ctx.Err() != nil {
@@ -400,13 +432,20 @@ func captureUnslopRelease(ctx context.Context, access unslopCaptureAccess) (resu
 		result.Reason = "unslop_cancelled"
 		return
 	}
+	if pending.Seal(receipt) != nil {
+		result.Reason = "capture_receipt_seal_failed_preserved"
+		return
+	}
+	if ctx.Err() != nil {
+		result.Reason = "unslop_cancelled"
+		return
+	}
 	// Commit rechecks the held export and publishes only after successful ACK,
 	// producer collection, original-input comparison, and snapshot cleanup.
-	if pending.Commit(ctx) != nil {
+	if pending.Commit(ctx) != nil || !pending.Published() {
 		result.Reason = "capture_receipt_failed_preserved"
 		return
 	}
-	committed = true
 	result.Qualified = true
 	result.Reason = "captured_release_receipt_published"
 	result.Receipt = &receipt

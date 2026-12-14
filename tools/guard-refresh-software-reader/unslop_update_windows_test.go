@@ -376,8 +376,8 @@ func TestUnslopReleaseConsumerUsesOriginBeforeHeldSoftware(t *testing.T) {
 }
 
 func TestUnslopCapturePinsCurrentProductInputs(t *testing.T) {
-	const source = "cb98dee1554f69e7bb2a0ca62b48834eadca895c"
-	const tree = "2bf0d6322bd1a98bf4115d8f295eed631f50808e"
+	const source = "1bd3b151dad2da57a065658b69702da95336a880"
+	const tree = "f4cb18dd3ed6a506c03a428aab973bfbd3dd60ab"
 	inputs := syntheticUnslopCapture().before
 	if inputs.Source != source || inputs.Merge != source || inputs.Tree != tree {
 		t.Fatalf("unexpected capture revision: %s / %s / %s", inputs.Source, inputs.Merge, inputs.Tree)
@@ -385,10 +385,24 @@ func TestUnslopCapturePinsCurrentProductInputs(t *testing.T) {
 	pins := unslopCaptureSourceBlobs()
 	want := map[string]string{
 		".gitattributes":                         "3403225fd205479425d02934cc0ae8e1b8d873cb",
-		"Cargo.lock":                             "6837c52b654881ab1e8a32486631a3434acd4738",
-		"src/main.rs":                            "34db926315811692d13c39d1bd709649e55be3b8",
-		"src/rpc.rs":                             "a8dea21dd76523d288c1189488fa4b3ebbd3ed27",
-		"docs/distribution/godd-unslop-SKILL.md": "922935f9494416d1cf3a9e10c4a6cf12d48ed4dd",
+		"Cargo.lock":                             "5c2827a6444df81484bc67b3fccbfef8340b478f",
+		"Cargo.toml":                             "cc12d831c42c4f8d96d9d5d213f21d2e78409dd6",
+		"docs/distribution/godd-unslop-SKILL.md": "4bd529443afd797b3ab06038c44bbface7b418eb",
+		"src/claude_display.rs":                  "6657f8c7f7b939f31e39d0491545dc31707f4e75",
+		"src/claude_display/windows_cache.rs":    "d5e56d0421b896d00bcded0bfd212db75d96b752",
+		"src/format.rs":                          "33d4e62843d2f277888960e22e2164aa5daa6aff",
+		"src/lib.rs":                             "c0b8add51724aafd79c8be5d796baf654da7edb6",
+		"src/main.rs":                            "a065df2ff4beae22b11b29c51c0efd78f3bb3535",
+		"src/relationships.rs":                   "4e546a6d4239259c97b27ee35e2d1a6be5cf5e51",
+		"src/repository_skill.rs":                "35349aabb26956a069ac9c098a28c5028cd1926c",
+		"src/repository_skill/unix_metadata.rs":  "93b54676cb5033ebba0175a2da80eb848088674c",
+		"src/rewrite.rs":                         "9c353f916af3bf026c3e614178ccb59549853f57",
+		"src/rpc.rs":                             "96588391c0dbdea04826836e00eff98cddacf94d",
+		"src/skill.rs":                           "d1aafcaba874bbd73ca365ad1a222507414e5209",
+		"src/style.rs":                           "3f571c81feb21ad1ed07a26151bbfa881a8e6e73",
+	}
+	if len(pins) != len(want) {
+		t.Fatalf("got %d source pins; want %d", len(pins), len(want))
 	}
 	for path, blob := range want {
 		if pins[path] != blob {
@@ -399,10 +413,12 @@ func TestUnslopCapturePinsCurrentProductInputs(t *testing.T) {
 		t.Fatal("current input set was rejected")
 	}
 	for _, tc := range []struct{ path, oldBlob string }{
+		{"Cargo.lock", "6837c52b654881ab1e8a32486631a3434acd4738"},
 		{"src/main.rs", "308eaf162453f4e71777f1bfca668da56dce50ac"},
 		{"src/rpc.rs", "7aab0b15b283e2ad727d4a7e5ec96903cdd3453d"},
 		{"docs/distribution/godd-unslop-SKILL.md", "697fd9503e9800d568f7062dfd6decb34fe9ef9b"},
 		{".gitattributes", ""},
+		{"src/claude_display/windows_cache.rs", ""},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			s := syntheticUnslopCapture()

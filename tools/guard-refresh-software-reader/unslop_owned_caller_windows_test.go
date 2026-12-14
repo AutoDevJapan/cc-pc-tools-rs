@@ -39,11 +39,114 @@ func ownedCallerFixture(t *testing.T, collected bool) (*unslopOwnedCaller, *norm
 
 func TestUnslopOwnedCallerNormalRouteFailsBeforeAcquisition(t *testing.T) {
 	var out bytes.Buffer
-	if exit := runNormalUnslopOwnedCapture(context.Background(), &out); exit != 1 { t.Fatal("unavailable owner was accepted",exit) }
+	exit := run([]string{"--capture-unslop-release"}, &out, func() softwareObservation {
+		t.Fatal("capture route fell through to software observation")
+		return softwareObservation{}
+	})
+	if exit != 1 {
+		t.Fatalf("unavailable owner returned exit %d; want 1", exit)
+	}
 	var result unslopOwnedCallerResult
-	if err:=json.Unmarshal(out.Bytes(),&result);err!=nil { t.Fatal(err) }
-	if result.CallerReason!="capture_owner_unavailable"||result.Qualified||result.ResultSaved||result.OwnedInputsRetained||result.CleanupComplete||result.DataAccessGranted||result.UpdatePerformed { t.Fatal("normal unconnected owner became authority",result) }
-	if strings.Contains(out.String(),"C:")||strings.Contains(out.String(),"D:") { t.Fatal("fixed failure disclosed a path") }
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.CallerReason != "capture_owner_unavailable" ||
+		result.DurableReason != "durable_controller_unavailable" ||
+		result.Reason != "missing_producer_provenance" || result.Generation != "" {
+		t.Fatal("normal route did not return the fixed unconnected result", result)
+	}
+	if result.Qualified || result.DataAccessGranted || result.UpdatePerformed ||
+		result.CaptureAttempted || result.ResultSaved || result.OwnedInputsRetained ||
+		result.Receipt != nil || result.ReceiptPublished || result.CleanupComplete || result.CleanupPending {
+		t.Fatal("normal unconnected owner became authority", result)
+	}
+	if strings.Contains(out.String(), "C:") || strings.Contains(out.String(), "D:") {
+		t.Fatal("fixed failure disclosed a path")
+	}
+}
+
+func TestUnslopOwnedCallerRejectsUnqualifiedToolchainBeforeFactory(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason  string
+		configure    func(*softwareRustSyntheticAccess)
+		opens, checks int
+	}{
+		{
+			name:   "origin-unavailable",
+			reason: "toolchain_origin_unavailable",
+			configure: func(access *softwareRustSyntheticAccess) {
+				access.mode = "origin-error"
+			},
+		},
+		{
+			name:   "held-identity-mismatch",
+			reason: "toolchain_inputs_mismatch",
+			configure: func(access *softwareRustSyntheticAccess) {
+				access.session.held.Cargo.ViaInstallIdentity.Created = "different"
+			},
+			opens: 1,
+		},
+		{
+			name:   "held-recheck-failed",
+			reason: "toolchain_origin_unavailable",
+			configure: func(access *softwareRustSyntheticAccess) {
+				access.session.mode = "before-check"
+			},
+			opens: 1, checks: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newDurableTestStore(t)
+			root, err := newUnslopCallerHeldRoot(store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				unslopCallerRoots.Lock()
+				defer unslopCallerRoots.Unlock()
+				delete(unslopCallerRoots.stores, store)
+				delete(unslopCallerRoots.identities, root.identity)
+			})
+			provider, access := syntheticSoftwareRustProvider()
+			tc.configure(access)
+			caller, err := newUnslopOwnedCaller(root, provider, func(context.Context, rustToolchainHeld, unslopRustToolchainBinding) (unslopCaptureAccess, error) {
+				t.Fatal("unqualified toolchain reached the capture factory")
+				return unslopCaptureAccess{}, errSoftwareRustMismatch
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			result := caller.Begin(ctx)
+			if result.Reason != tc.reason || result.ToolchainReason != tc.reason ||
+				result.CallerReason != "capture_failed_cleaned" || !result.ResultSaved ||
+				!result.CleanupComplete || result.CleanupPending || result.ToolchainCleanupFailed {
+				t.Fatal("toolchain rejection was not saved and cleaned", result)
+			}
+			if result.CaptureAttempted || result.Qualified || result.DataAccessGranted || result.UpdatePerformed ||
+				result.Receipt != nil || result.ReceiptPublished || result.OwnedInputsRetained ||
+				result.RetainedOwner != nil || caller.controller.ownedCapture != nil {
+				t.Fatal("toolchain rejection left capture authority", result)
+			}
+			events := caller.controller.journal.events
+			if len(events) != 2 || events[0].Kind != "started" || events[1].Kind != "final" ||
+				events[1].Capture == nil || events[1].Capture.ToolchainReason != tc.reason ||
+				root.store != nil || root.heldRoot != nil {
+				t.Fatal("toolchain rejection did not finish its own journal and root lifecycle")
+			}
+			for _, again := range []unslopOwnedCallerResult{caller.Begin(ctx), caller.Resume(ctx)} {
+				if again.Generation != result.Generation || again.CallerReason != result.CallerReason ||
+					again.ToolchainReason != result.ToolchainReason || !again.CleanupComplete {
+					t.Fatal("retry changed completed toolchain rejection", again)
+				}
+			}
+			if access.origins != 1 || access.opens != tc.opens ||
+				access.session.checks != tc.checks || access.session.closed != tc.opens {
+				t.Fatalf("unexpected origin/open/recheck/close counts: %d/%d/%d/%d",
+					access.origins, access.opens, access.session.checks, access.session.closed)
+			}
+		})
+	}
 }
 
 func TestUnslopOwnedCallerStartsOnlyOnceAndRetriesSameFinal(t *testing.T) {

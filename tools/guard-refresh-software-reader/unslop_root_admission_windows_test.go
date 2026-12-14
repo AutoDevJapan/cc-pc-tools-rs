@@ -20,6 +20,7 @@ func TestUnslopCallerRootConsumesOnlyHeldStore(t *testing.T) {
 
 func TestUnslopCallerRootNamespaceCannotUseCaptureNamespace(t *testing.T) {
 	const oldRoot = unslopSourceRoot + "/target/unslop-captured-release-v1"
+	const cb98Root = unslopSourceRoot + "/target/unslop-captured-release-cb98dee1554f"
 	for _, tc := range []struct {
 		name, path string
 		separate   bool
@@ -31,11 +32,16 @@ func TestUnslopCallerRootNamespaceCannotUseCaptureNamespace(t *testing.T) {
 		{"previous-normalized", strings.ToUpper(filepath.FromSlash(oldRoot)) + `\`, false},
 		{"previous-child", filepath.Join(oldRoot, "journal"), false},
 		{"previous-descendant", filepath.Join(oldRoot, "source", "journal"), false},
+		{"cb98", cb98Root, false},
+		{"cb98-normalized", strings.ToUpper(filepath.FromSlash(cb98Root)) + `\`, false},
+		{"cb98-child", filepath.Join(cb98Root, "journal"), false},
+		{"cb98-descendant", filepath.Join(cb98Root, "source", "journal"), false},
 		{"shared-parent", filepath.Dir(oldRoot), false},
 		{"shared-grandparent", filepath.Dir(filepath.Dir(oldRoot)), false},
 		{"sibling", filepath.Join(filepath.Dir(oldRoot), "unslop-outcomes-v1"), true},
 		{"current-prefix-sibling", unslopCaptureRoot + "-journal", true},
 		{"previous-prefix-sibling", oldRoot + "-journal", true},
+		{"cb98-prefix-sibling", cb98Root + "-journal", true},
 		{"shorter-prefix-sibling", filepath.Join(filepath.Dir(oldRoot), "unslop-captured-release"), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

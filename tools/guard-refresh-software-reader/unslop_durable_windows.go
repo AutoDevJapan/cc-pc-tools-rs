@@ -287,10 +287,14 @@ type unslopDurableJournal struct {
 	pending *unslopDurableEvent
 }
 
-// Only metadata recovery recognizes the previous fixed source and command.
+// Only metadata recovery recognizes the retired sources and their fixed commands.
 // A live writer accepts the current tuple exclusively.
-const unslopPreviousCaptureSource = "0c12029d1a383f406bd0bdbf87d40bc2af1b1279"
-const unslopPreviousCommandSHA = "e5cd17481b074394ec9eaee4bb177f2fc05a1093dc7847daffe173ae618d2293"
+const (
+	unslopPreviousCaptureSource = "0c12029d1a383f406bd0bdbf87d40bc2af1b1279"
+	unslopPreviousCommandSHA    = "e5cd17481b074394ec9eaee4bb177f2fc05a1093dc7847daffe173ae618d2293"
+	unslopCB98CaptureSource     = "cb98dee1554f69e7bb2a0ca62b48834eadca895c"
+	unslopCB98CommandSHA        = "d6dd89e82962dda8e319f33b58fa7a6f8c12b3c47bad1b0f3cc708aa8f1675ef"
+)
 
 func (j *unslopDurableJournal) load() error {
 	return j.loadEvents(false)
@@ -312,8 +316,13 @@ func (j *unslopDurableJournal) loadEvents(history bool) error {
 		var e unslopDurableEvent
 		dec:=json.NewDecoder(bytes.NewReader(raw));dec.DisallowUnknownFields()
 		if dec.Decode(&e)!=nil||dec.Decode(new(any))!=io.EOF||e.Generation!=j.generation||e.Sequence!=n {clear(raw);return errUnslopDurableConflict}
-		if history && n == 1 && e.Source == unslopPreviousCaptureSource {
-			source, commandSHA = unslopPreviousCaptureSource, unslopPreviousCommandSHA
+		if history && n == 1 {
+			switch e.Source {
+			case unslopPreviousCaptureSource:
+				source, commandSHA = unslopPreviousCaptureSource, unslopPreviousCommandSHA
+			case unslopCB98CaptureSource:
+				source, commandSHA = unslopCB98CaptureSource, unslopCB98CommandSHA
+			}
 		}
 		if !e.validFor(source, commandSHA) {clear(raw);return errUnslopDurableConflict}
 		canonical,_:=json.Marshal(e)
@@ -723,6 +732,8 @@ func (c *unslopDurableController) Retain(ctx context.Context,owner *unslopRetain
 }
 
 type unslopDurableRecovery struct {
+	Source string `json:"source,omitempty"`
+	SourceStatus string `json:"source_status,omitempty"`
 	Generation string `json:"generation"`
 	State string `json:"state"`
 	Capture *unslopDurableCapture `json:"capture,omitempty"`
@@ -758,6 +769,12 @@ func (s *unslopDurableStore) Recover(ctx context.Context,generation string) (uns
 		r.PendingWrite=true
 		if r.Owner!=nil {r.State="durable_owner_reconciliation_required"}else{r.State="durable_recovery_incomplete"}
 	}else if !errors.Is(err,os.ErrNotExist){return r,errUnslopDurable}
+	// The validated journal identifies the source. This is audit metadata only.
+	r.Source = j.events[0].Source
+	r.SourceStatus = "current"
+	if r.Source != unslopCaptureSource {
+		r.SourceStatus = "historical_only"
+	}
 	return r,nil
 }
 

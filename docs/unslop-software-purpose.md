@@ -29,7 +29,7 @@
 
 | 段階 | 正常なproviderが行うこと | 不足した場合 |
 | --- | --- | --- |
-| `Before` | 固定commitの11ファイルをGit blobと保持バッファで照合する。`.gitattributes` と埋込みSkillも含める。Cargo.lockで確認した依存、使用する設定、toolchain、namespaceのidentityも記録する | ビルドを始めない |
+| `Before` | 固定commitの16ファイルをGit blobと保持バッファで照合する。`.gitattributes` と埋込みSkillも含める。Cargo.lockで確認した依存、使用する設定、toolchain、namespaceのidentityも記録する | ビルドを始めない |
 | `Build` | 共有ゲートを使い、固定コマンドを1回だけ実行する。新namespace、オフラインの依存、Cargo JSON、元の実call、子プロセスの開始・Job割当・終了・回収を結ぶ | 成果物を開かない |
 | `After` | 同じ保持ファイルとnamespaceを再確認する。ファイルの追加、内容・identity・設定・依存の変化を確認する | 成果物を配布しない |
 | `WithArtifact` | Cargoが報告した新しい実行物と、その許されたaliasを保持する。後続へ渡すのは、確認した同じバッファだけにする | 配布記録を発行しない |
@@ -54,6 +54,13 @@ native側で診断文を除いたJSONを作る場合は、上限付きparserが�
 `unslopCapturedManifest` は、入力一覧の構造と前後の同一性を確認する処理である。
 それだけで、実ファイルを読み取ったことや、コンパイラが使った全入力を確認したことにはしない。
 実際のblob・依存checksum・全入力集合・保持ハンドルの確認は、native providerの責任として残る。
+
+## 製造ジャーナルを監査する
+
+`Recover` と `RecoverAll` は、検証済みイベントがある場合に `source` に製造ソースのコミットを返す。
+`source_status` は、現行の固定コミットなら `current`、監査でのみ参照できる旧世代なら `historical_only` となる。
+記録が空か、照合に失敗した場合は、どちらの項目も返さない。
+`state` と `receipt_published` は従来どおり保存時の結果を示し、取り込みの可否は既存の手順で確認する。
 
 ## 元のインストール先へ反映する
 

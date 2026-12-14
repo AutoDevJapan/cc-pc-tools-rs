@@ -712,6 +712,10 @@ func TestUnslopDurableReceiptCommandMatchesGeneration(t *testing.T) {
 	current := fixedUnslopToolchainPurpose().CommandSHA
 	previous := unslopPreviousCommandSHA
 	const oldRoot = unslopSourceRoot + "/target/unslop-captured-release-v1"
+	// These pins are the command and namespace in use before the retarget.
+	const cb98Source = "cb98dee1554f69e7bb2a0ca62b48834eadca895c"
+	const cb98Root = unslopSourceRoot + "/target/unslop-captured-release-cb98dee1554f"
+	const cb98Command = "d6dd89e82962dda8e319f33b58fa7a6f8c12b3c47bad1b0f3cc708aa8f1675ef"
 
 	t.Run("live-projection", func(t *testing.T) {
 		for _, complete := range []bool{false, true} {
@@ -720,9 +724,11 @@ func TestUnslopDurableReceiptCommandMatchesGeneration(t *testing.T) {
 			if _, err := unslopDurableReceiptOf(r); err != nil {
 				t.Fatalf("current receipt (complete=%t): %v", complete, err)
 			}
-			r.CommandSHA = previous
-			if receipt, err := unslopDurableReceiptOf(r); !errors.Is(err, errUnslopDurableConflict) || receipt != nil {
-				t.Fatalf("retired command projected for live capture (complete=%t): %v", complete, err)
+			for _, retiredCommand := range []string{previous, cb98Command} {
+				r.CommandSHA = retiredCommand
+				if receipt, err := unslopDurableReceiptOf(r); !errors.Is(err, errUnslopDurableConflict) || receipt != nil {
+					t.Fatalf("retired command projected for live capture (complete=%t): %v", complete, err)
+				}
 			}
 		}
 	})
@@ -730,11 +736,18 @@ func TestUnslopDurableReceiptCommandMatchesGeneration(t *testing.T) {
 	for _, tc := range []struct {
 		name, source, root, command, receiptCommand string
 		wantOK                                      bool
+		finalSource, finalCommand                   string
 	}{
-		{"current", unslopCaptureSource, unslopCaptureRoot, current, current, true},
-		{"previous", unslopPreviousCaptureSource, oldRoot, previous, previous, true},
-		{"current-with-previous-receipt", unslopCaptureSource, unslopCaptureRoot, current, previous, false},
-		{"previous-with-current-receipt", unslopPreviousCaptureSource, oldRoot, previous, current, false},
+		{"current", unslopCaptureSource, unslopCaptureRoot, current, current, true, "", ""},
+		{"previous", unslopPreviousCaptureSource, oldRoot, previous, previous, true, "", ""},
+		{"cb98-history", cb98Source, cb98Root, cb98Command, cb98Command, true, "", ""},
+		{"current-with-cb98-receipt", unslopCaptureSource, unslopCaptureRoot, current, cb98Command, false, "", ""},
+		{"cb98-with-current-receipt", cb98Source, cb98Root, cb98Command, current, false, "", ""},
+		{"cb98-with-older-receipt", cb98Source, cb98Root, cb98Command, previous, false, "", ""},
+		{"current-with-previous-receipt", unslopCaptureSource, unslopCaptureRoot, current, previous, false, "", ""},
+		{"previous-with-current-receipt", unslopPreviousCaptureSource, oldRoot, previous, current, false, "", ""},
+		{"cb98-with-current-final", cb98Source, cb98Root, cb98Command, cb98Command, false, unslopCaptureSource, current},
+		{"current-with-previous-final", unslopCaptureSource, unslopCaptureRoot, current, current, false, unslopPreviousCaptureSource, previous},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newDurableTestStore(t)
@@ -759,9 +772,12 @@ func TestUnslopDurableReceiptCommandMatchesGeneration(t *testing.T) {
 					if event.Kind == "sealed" {
 						sealedSHA = receipt.SHA
 					}
-					if got := event.validFor(tc.source, tc.command); got != tc.wantOK {
-						t.Errorf("%s accepted=%t; want %t", event.Kind, got, tc.wantOK)
+					if want := tc.receiptCommand == tc.command; event.validFor(tc.source, tc.command) != want {
+						t.Fatalf("%s validity did not match the receipt command", event.Kind)
 					}
+				}
+				if event.Kind == "final" && tc.finalSource != "" {
+					event.Source, event.CommandSHA = tc.finalSource, tc.finalCommand
 				}
 				// Recompute the complete chain so a bad predecessor cannot cause the rejection.
 				raw, err := json.Marshal(event)
@@ -775,14 +791,88 @@ func TestUnslopDurableReceiptCommandMatchesGeneration(t *testing.T) {
 			}
 			history, err := store.Recover(ctx, generation)
 			if !tc.wantOK {
-				if !errors.Is(err, errUnslopDurableConflict) || history.Capture != nil || history.ReceiptSHA != "" || history.ReceiptPublished || history.Qualified || history.DataAccessGranted {
-					t.Fatal("mixed receipt reported as recovered", history, err)
+				if !errors.Is(err, errUnslopDurableConflict) || history.State != "durable_recovery_unknown" ||
+					history.Capture != nil || history.ReceiptSHA != "" || history.ReceiptPublished || history.Qualified || history.DataAccessGranted {
+					t.Fatal("mixed journal reported as recovered", history, err)
 				}
+				assertUnslopRecoveryOmitsSource(t, history)
 				return
 			}
 			if err != nil || history.State != "durable_capture_result_saved" || !history.ReceiptPublished || history.Publication != "published" || sealedSHA == "" || history.ReceiptSHA != sealedSHA || history.Qualified || history.DataAccessGranted {
 				t.Fatal("complete history was not recovered as metadata", history, err)
 			}
+			var audit struct {
+				Generation        string `json:"generation"`
+				State             string `json:"state"`
+				ReceiptSHA        string `json:"receipt_sha256"`
+				ReceiptPublished  bool   `json:"receipt_published"`
+				Qualified         *bool  `json:"qualified"`
+				DataAccessGranted *bool  `json:"data_access_granted"`
+				Source            string `json:"source"`
+				SourceStatus      string `json:"source_status"`
+			}
+			raw, err := json.Marshal(history)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(raw, &audit); err != nil {
+				t.Fatal(err)
+			}
+			wantStatus := "current"
+			if tc.source != unslopCaptureSource {
+				wantStatus = "historical_only"
+			}
+			if audit.Generation != generation || audit.State != history.State ||
+				audit.ReceiptSHA != sealedSHA || !audit.ReceiptPublished ||
+				audit.Qualified == nil || *audit.Qualified ||
+				audit.DataAccessGranted == nil || *audit.DataAccessGranted {
+				t.Fatal("audit metadata changed the existing recovery fields", string(raw))
+			}
+			if audit.Source != tc.source || audit.SourceStatus != wantStatus {
+				t.Fatalf("audit source = %q (%q); want %q (%q)", audit.Source, audit.SourceStatus, tc.source, wantStatus)
+			}
+			all, err := store.RecoverAll(ctx)
+			if err != nil || len(all) != 1 {
+				t.Fatal("audit list did not return the saved generation", all, err)
+			}
+			listed, err := json.Marshal(all[0])
+			if err != nil || !bytes.Equal(listed, raw) {
+				t.Fatal("audit list changed the recovery metadata", string(listed), err)
+			}
+			if tc.source != unslopCaptureSource {
+				journal := &unslopDurableJournal{store: store, generation: generation}
+				if _, err := journal.append(ctx, unslopDurableEvent{Kind: "final", Capture: history.Capture}); !errors.Is(err, errUnslopDurableConflict) {
+					t.Fatal("historical journal was accepted by the writer", err)
+				}
+			}
 		})
+	}
+}
+
+func TestUnslopDurableRecoveryWithoutEventsOmitsSource(t *testing.T) {
+	store := newDurableTestStore(t)
+	generation := strings.Repeat("a", 32)
+	if err := store.reserve(generation); err != nil {
+		t.Fatal(err)
+	}
+	result, err := store.Recover(context.Background(), generation)
+	if err != nil || result.State != "durable_recovery_incomplete" {
+		t.Fatal("empty journal did not recover as incomplete", result, err)
+	}
+	assertUnslopRecoveryOmitsSource(t, result)
+}
+
+func assertUnslopRecoveryOmitsSource(t *testing.T, result unslopDurableRecovery) {
+	t.Helper()
+	raw, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if fields["source"] != nil || fields["source_status"] != nil {
+		t.Fatal("unvalidated journal returned source metadata", string(raw))
 	}
 }

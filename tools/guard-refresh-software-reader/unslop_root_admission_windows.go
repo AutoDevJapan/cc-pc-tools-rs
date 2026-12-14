@@ -33,7 +33,10 @@ type unslopCallerHeldRoot struct {
 	closeError error
 }
 
-const unslopPreviousCaptureRoot = unslopSourceRoot + "/target/unslop-captured-release-v1"
+const (
+	unslopPreviousCaptureRoot = unslopSourceRoot + "/target/unslop-captured-release-v1"
+	unslopCB98CaptureRoot     = unslopSourceRoot + "/target/unslop-captured-release-cb98dee1554f"
+)
 
 func unslopCallerRootNamespace(path string) bool {
 	clean := func(p string) string { return strings.ToLower(filepath.ToSlash(filepath.Clean(p))) }
@@ -42,7 +45,7 @@ func unslopCallerRootNamespace(path string) bool {
 	if journal == "." {
 		return false
 	}
-	for _, root := range [...]string{unslopCaptureRoot, unslopPreviousCaptureRoot} {
+	for _, root := range [...]string{unslopCaptureRoot, unslopPreviousCaptureRoot, unslopCB98CaptureRoot} {
 		capture := clean(root)
 		if journal == capture || strings.HasPrefix(journal, boundary(capture)) || strings.HasPrefix(capture, boundary(journal)) {
 			return false

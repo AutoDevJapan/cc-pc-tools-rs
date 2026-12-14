@@ -7,6 +7,7 @@ on:
     paths: ['shared-todo-cloud/**', 'cc-todo/**', 'cc-job-policy/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/shared-todo-cloud.yml']
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -21,6 +22,8 @@ jobs:
           - os: ubuntu-24.04
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.os == 'windows-2025' && 30 || 10 }}
+    env:
+      CI_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     defaults:
       run:
         working-directory: shared-todo-cloud
@@ -30,7 +33,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CI_REPOSITORY: ${{ github.repository }}
           CI_BRANCH: ${{ github.head_ref || github.ref_name }}
-          CI_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         working-directory: ${{ runner.temp }}
         shell: pwsh
         run: |
@@ -63,6 +65,8 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: '0'
         run: |
           $ErrorActionPreference = 'Stop'
+          go run ./internal/capacityartifacts check-source
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $fixtureRoot = Join-Path $env:RUNNER_TEMP 'shared-todo-capacity'
           New-Item -ItemType Directory -Path $fixtureRoot | Out-Null
           rustup toolchain install 1.95.0 --profile minimal
@@ -74,7 +78,103 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "TODO_CAPACITY_TEST_CLI=$(Join-Path $fixtureRoot 'cargo/debug/todo.exe')" >> $env:GITHUB_ENV
           "TODO_CAPACITY_TEST_BRIDGE=$bridge" >> $env:GITHUB_ENV
+      - name: Record the Windows capacity fixture inputs
+        id: capacity-inputs
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $digest = & go run ./internal/capacityartifacts capture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($digest).Count -ne 1 -or $digest -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid capacity fixture input digest' }
+          "digest=$digest" >> $env:GITHUB_OUTPUT
+          "shared_todo_windows_inputs_sha256=$digest"
+      - name: Run Windows race tests and record fixture results
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $results = Join-Path $env:RUNNER_TEMP 'shared-todo-capacity/capacity-test.jsonl'
+          go test -json -count=1 -race -timeout 120s ./... > $results
+          $testExit = $LASTEXITCODE
+          Get-Content -LiteralPath $results -Encoding UTF8
+          exit $testExit
       - run: go test -race -timeout 120s ./...
+        if: runner.os != 'Windows'
       - run: go vet ./...
+      - name: Prepare the tested Windows capacity manifest
+        id: capacity-manifest
+        if: runner.os == 'Windows'
+        env:
+          CAPACITY_INPUT_SHA256: ${{ steps.capacity-inputs.outputs.digest }}
+        shell: pwsh
+        run: |
+          $result = @(& go run ./internal/capacityartifacts finalize)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($result.Count -ne 2 -or $result[0] -cnotmatch '^shared_todo_windows_manifest_sha256=([0-9a-f]{64})$') { throw 'Missing capacity manifest digest' }
+          "digest=$($Matches[1])" >> $env:GITHUB_OUTPUT
+          $result
+      - name: Check the three tested Windows capacity files before upload
+        id: capacity-preflight
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CAPACITY_INPUT_SHA256: ${{ steps.capacity-inputs.outputs.digest }}
+          CAPACITY_MANIFEST_SHA256: ${{ steps.capacity-manifest.outputs.digest }}
+        run: |
+          go run ./internal/capacityartifacts preflight
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Retain the tested Windows capacity files
+        id: capacity-upload
+        if: runner.os == 'Windows' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.capacity-preflight.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: shared-todo-capacity-windows-${{ env.CI_SOURCE_SHA }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/shared-todo-capacity/cargo/debug/todo.exe
+            ${{ runner.temp }}/shared-todo-capacity/todo-cloud-bridge.exe
+            ${{ runner.temp }}/shared-todo-capacity/windows-capacity-manifest.json
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: false
+      - name: Verify the retained Windows capacity files
+        if: runner.os == 'Windows' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.capacity-upload.outputs.artifact-id }}
+          CAPACITY_ARCHIVE_SHA256: ${{ steps.capacity-upload.outputs.artifact-digest }}
+          CAPACITY_MANIFEST_SHA256: ${{ steps.capacity-manifest.outputs.digest }}
+        run: |
+          if ($env:ARTIFACT_ID -cnotmatch '^[1-9][0-9]{0,19}$' -or $env:CAPACITY_ARCHIVE_SHA256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Missing server artifact ID or digest' }
+          $endpoint = "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$env:ARTIFACT_ID"
+          $body = & gh api --method GET $endpoint
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $artifact = ($body -join [char]10) | ConvertFrom-Json
+          $expectedName = "shared-todo-capacity-windows-$env:CI_SOURCE_SHA-$env:GITHUB_RUN_ATTEMPT"
+          if ([string]$artifact.id -cne $env:ARTIFACT_ID -or $artifact.name -cne $expectedName -or
+              $artifact.expired -ne $false -or $artifact.digest -cne "sha256:$env:CAPACITY_ARCHIVE_SHA256" -or
+              [string]$artifact.workflow_run.id -cne $env:GITHUB_RUN_ID -or
+              [string]$artifact.workflow_run.repository_id -cne $env:GITHUB_REPOSITORY_ID -or
+              [string]$artifact.workflow_run.head_repository_id -cne $env:GITHUB_REPOSITORY_ID -or
+              $artifact.workflow_run.head_branch -cne 'main' -or $artifact.workflow_run.head_sha -cne $env:CI_SOURCE_SHA) {
+            throw 'Retained artifact metadata differs from the trusted Windows run'
+          }
+          $zip = Join-Path $env:RUNNER_TEMP 'shared-todo-capacity/windows-capacity-artifact.zip'
+          & gh api --method GET "$endpoint/zip" > $zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go run ./internal/capacityartifacts verify
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $receipt = [ordered]@{
+            artifact_id = $env:ARTIFACT_ID
+            name = $expectedName
+            revision = $env:CI_SOURCE_SHA
+            run_id = $env:GITHUB_RUN_ID
+            run_attempt = $env:GITHUB_RUN_ATTEMPT
+            expires_at = $artifact.expires_at
+            archive_sha256 = $env:CAPACITY_ARCHIVE_SHA256
+            manifest_sha256 = $env:CAPACITY_MANIFEST_SHA256
+          }
+          $verified = 'shared_todo_windows_artifact_verified=' + ($receipt | ConvertTo-Json -Compress)
+          Write-Output $verified
+          $verified >> $env:GITHUB_STEP_SUMMARY
       - if: runner.os != 'Windows'
         run: go build ./cmd/...

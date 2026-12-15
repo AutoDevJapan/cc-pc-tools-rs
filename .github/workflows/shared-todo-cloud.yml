@@ -146,20 +146,30 @@ jobs:
         run: |
           if ($env:ARTIFACT_ID -cnotmatch '^[1-9][0-9]{0,19}$' -or $env:CAPACITY_ARCHIVE_SHA256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Missing server artifact ID or digest' }
           function Save-CapacityArtifact([string]$stage, [string]$resource, [string]$destination) {
+            $ErrorActionPreference = 'Stop'
             $PSNativeCommandUseErrorActionPreference = $false
-            $stderr = "$destination.stderr"
-            for ($request = 1; $request -le 3; $request++) {
-              & gh api --method GET $resource > $destination 2> $stderr
-              $code = $LASTEXITCODE
-              if ($code -eq 0) { return }
+            $temporary = "$destination.$([Guid]::NewGuid().ToString('N')).tmp"
+            $stderr = "$temporary.stderr"
+            try {
+              for ($request = 1; $request -le 3; $request++) {
+                & gh api --method GET $resource > $temporary 2> $stderr
+                $code = $LASTEXITCODE
+                if ($code -eq 0) {
+                  [IO.File]::Move($temporary, $destination, $true)
+                  return
+                }
 
-              $message = ([string](Get-Content -LiteralPath $stderr -Raw)).Trim()
-              $status = if ($message -cmatch '^gh: [^\r\n]+ \(HTTP ([0-9]{3})\)') { " HTTP $($Matches[1])" } else { '' }
-              if ($message -cne 'gh: Not Found (HTTP 404)' -or $request -eq 3) {
-                throw "Artifact $env:ARTIFACT_ID $stage request $request failed in run $env:GITHUB_RUN_ID (gh exit $code$status)"
+                $message = ([string](Get-Content -LiteralPath $stderr -Raw)).Trim()
+                $status = if ($message -cmatch '(?m)^gh: (?:HTTP (?<code>[0-9]{3})|[^\r\n]+ \(HTTP (?<code>[0-9]{3})\))\r?$') { " HTTP $($Matches['code'])" } else { '' }
+                $retryable = $message -ceq 'gh: Not Found (HTTP 404)' -or ($stage -ceq 'zip' -and $message -ceq 'gh: HTTP 404')
+                if (!$retryable -or $request -eq 3) {
+                  throw "Artifact $env:ARTIFACT_ID $stage request $request failed in run $env:GITHUB_RUN_ID (gh exit $code$status)"
+                }
+                Write-Host "Artifact $env:ARTIFACT_ID $stage returned HTTP 404 in run $env:GITHUB_RUN_ID on request $request, retrying in ${request}s"
+                Start-Sleep -Seconds $request
               }
-              Write-Host "Artifact $env:ARTIFACT_ID $stage returned HTTP 404 in run $env:GITHUB_RUN_ID on request $request, retrying in ${request}s"
-              Start-Sleep -Seconds $request
+            } finally {
+              Remove-Item -LiteralPath $temporary, $stderr -Force -ErrorAction SilentlyContinue
             }
           }
           $endpoint = "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$env:ARTIFACT_ID"

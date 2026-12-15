@@ -148,8 +148,11 @@ func TestSizeIndexMigrationPreservesRootStateHistoryAndReceipts(t *testing.T) {
 
 func TestOversizedPCDocumentRejectsWebAndLeaseCommitAtomically(t *testing.T) {
 	s, _ := stateFixture(t)
-	large := strings.Repeat("x", 33<<20)
-	seedItem := json.RawMessage(`{"id":1,"notes":"` + large + `","lastJob":null,"lastjob":false,"unknown":9007199254740993}`)
+	// Fill the existing ledger near its real limit once. Leave room for the
+	// corrected write while keeping each rejected proposal small.
+	const headroom = 1 << 20
+	notes := strings.Repeat("x", MaxDocumentBytes-headroom)
+	seedItem := json.RawMessage(`{"id":1,"notes":"` + notes + `","lastJob":null,"lastjob":false,"unknown":9007199254740993}`)
 	if _, err := s.Update(UpdateRequest{RequestID: "bounded-seed", Upserts: []json.RawMessage{seedItem}}); err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +162,10 @@ func TestOversizedPCDocumentRejectsWebAndLeaseCommitAtomically(t *testing.T) {
 	}
 	var sizeBefore []byte
 	_ = s.view(func(tx *bolt.Tx) error { sizeBefore = bytes.Clone(tx.Bucket(bControl).Get(kItemSizes)); return nil })
-	tooLarge := json.RawMessage(`{"id":2,"note":"` + large + `"}`)
+	tooLarge := json.RawMessage(`{"id":2,"note":"` + strings.Repeat("x", 2*headroom) + `"}`)
+	if len(before.Document)+len(tooLarge) <= MaxDocumentBytes {
+		t.Fatal("fixture does not exceed the document size limit")
+	}
 	assertRejected := func(t *testing.T, requestID string, err error) {
 		t.Helper()
 		if !errors.Is(err, ErrDocumentTooLarge) || err.Error() != "invalid: document_too_large" {

@@ -293,7 +293,8 @@ func TestBrowserArchiveCombinesComplementarySizeChanges(t *testing.T) {
 		}
 		return size
 	}
-	initial := sizeOf(edit, a, b, c, encodeObject(filler))
+	emptyFiller := encodeObject(filler)
+	initial := sizeOf(edit, a, b, c, emptyFiller)
 	if initial.Pretty >= MaxDocumentBytes-2 {
 		t.Fatalf("oversized fixture skeleton: %d", initial.Pretty)
 	}
@@ -302,16 +303,19 @@ func TestBrowserArchiveCombinesComplementarySizeChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	smallFiller := encodeObject(filler)
-	afterText := sizeOf(edit, a, b, c, smallFiller)
-	if afterText.Raw >= MaxDocumentBytes {
-		t.Fatalf("fixture did not leave room for raw whitespace: %d", afterText.Raw)
+	// Only the padding string grew, so the raw document grows by the same number of bytes.
+	rawAfterText := initial.Raw + uint64(len(smallFiller)-len(emptyFiller))
+	if rawAfterText >= MaxDocumentBytes {
+		t.Fatalf("fixture did not leave room for raw whitespace: %d", rawAfterText)
 	}
-	rawSpaces := MaxDocumentBytes + 1 - int(afterText.Raw)
+	rawSpaces := MaxDocumentBytes + 1 - int(rawAfterText)
 	padding := json.RawMessage(string(smallFiller[:len(smallFiller)-1]) + strings.Repeat(" ", rawSpaces) + "}")
-	paddingSize, err := measureJSON(padding, 2)
+	paddingSize, err := measureJSON(smallFiller, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The spaces before the closing brace only increase the raw size.
+	paddingSize.Raw = uint64(len(padding))
 	check := func(rowA, rowB json.RawMessage, wantRaw, wantPretty uint64) {
 		t.Helper()
 		small := sizeOf(edit, rowA, rowB, c)

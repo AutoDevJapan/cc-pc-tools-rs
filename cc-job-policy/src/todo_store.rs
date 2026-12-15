@@ -156,7 +156,8 @@ fn write_with_limit<'a>(path: &Path, db: &'a Value, limit: usize) -> Result<Cow<
     if let Some(items) = db["items"].as_array() {
         for (index, item) in items.iter().enumerate() {
             match item.get("note_history") {
-                None => (),
+                // Legacy rows can carry null. Leave the row intact and archive only arrays.
+                None | Some(Value::Null) => (),
                 Some(Value::Array(entries)) if entries.is_empty() => (),
                 Some(Value::Array(entries)) => candidates.push((
                     index,
@@ -405,6 +406,89 @@ mod tests {
     }
 
     #[test]
+    fn oversized_write_preserves_unedited_legacy_null_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("todo.json");
+        let before = json!({
+            "items": [
+                {"id": 1, "note": "before"},
+                {"id": 2, "note_history": ["a".repeat(900)]},
+                {"id": 3, "note_history": ["b".repeat(900)]},
+                {"id": 4, "status": "block", "note": "legacy", "note_history": null}
+            ],
+            "next_id": 5
+        });
+        write(&path, &before).unwrap();
+        let limit = encode(&before).unwrap().len();
+        let mut updated = before.clone();
+        updated["items"][0]["note"] = json!("y".repeat(900));
+        assert!(encode(&updated).unwrap().len() > limit);
+
+        write_with_limit(&path, &updated, limit).unwrap();
+        let saved_bytes = fs::read(&path).unwrap();
+        let saved = read(&path).unwrap();
+        assert!(saved_bytes.len() <= limit);
+        assert_eq!(saved["items"][0], updated["items"][0]);
+        assert_eq!(saved["items"][3], before["items"][3]);
+        for index in [1, 2] {
+            let row = &saved["items"][index];
+            assert_eq!(row["note_history"], json!([]));
+            assert_eq!(
+                crate::todo_history::materialized(&path, row).unwrap(),
+                before["items"][index]
+            );
+        }
+        let archives = temp.path().join("note-history-v1");
+        assert_eq!(fs::read_dir(&archives).unwrap().count(), 2);
+
+        write_with_limit(&path, &saved, limit).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), saved_bytes);
+        assert_eq!(fs::read_dir(archives).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn oversized_write_rejects_non_null_malformed_inline_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("todo.json");
+        let mut db = capacity_fixture();
+        write(&path, &db).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        for malformed in [json!({}), json!("null"), json!(false), json!(17)] {
+            db["items"][1]["note_history"] = malformed;
+            assert!(matches!(
+                write_with_limit(&path, &db, 4096),
+                Err(Error::History(reason)) if reason == "todo_history: invalid note history"
+            ));
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert!(!temp.path().join("note-history-v1").exists());
+        }
+    }
+
+    #[test]
+    fn oversized_write_with_only_legacy_null_history_is_too_large() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("todo.json");
+        let mut db = json!({
+            "items": [
+                {"id": 1, "note": "before"},
+                {"id": 2, "status": "block", "note_history": null}
+            ],
+            "next_id": 3
+        });
+        write(&path, &db).unwrap();
+        let before = fs::read(&path).unwrap();
+        db["items"][0]["note"] = json!("y".repeat(900));
+
+        assert!(matches!(
+            write_with_limit(&path, &db, before.len()),
+            Err(Error::TooLarge)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(!temp.path().join("note-history-v1").exists());
+    }
+
+    #[test]
     fn repeated_overflow_pages_and_explicit_restore_keep_order_duplicates_and_unknowns() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("todo.json");
@@ -573,7 +657,8 @@ mod tests {
     fn corrupted_existing_segment_or_duplicate_id_does_not_commit_new_references() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("todo.json");
-        let db = capacity_fixture();
+        let mut db = capacity_fixture();
+        db["items"][1]["note_history"] = Value::Null;
         write_with_limit(&path, &db, 4096).unwrap();
         let mut saved = read(&path).unwrap();
         let file = saved["items"][0]["note_history_archives"][0]["file"]
@@ -593,7 +678,21 @@ mod tests {
                 .count(),
             1
         );
-        fs::write(segment, original_segment).unwrap();
+        fs::write(&segment, &original_segment).unwrap();
+        let reference = saved["items"][0]["note_history_archives"][0].clone();
+        saved["items"][0]["note_history_archives"][0]["entries"] = json!(99);
+        let error = write_with_limit(&path, &saved, 4096).unwrap_err();
+        assert!(error.to_string().contains("archive entry count differs"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read(&segment).unwrap(), original_segment);
+        assert_eq!(
+            fs::read_dir(temp.path().join("note-history-v1"))
+                .unwrap()
+                .count(),
+            1
+        );
+        saved["items"][0]["note_history_archives"][0] = reference;
+
         saved["items"].as_array_mut().unwrap().push(json!({"id":1}));
         assert!(
             write_with_limit(&path, &saved, 4096)

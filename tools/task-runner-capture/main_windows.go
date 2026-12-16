@@ -185,9 +185,9 @@ func captureInventory(root string) ([]sourceRecord,error) {
             result=append(result,sourceRecord{Path:relative,Size:int64(len(raw)),SHA:hashBytes(raw),Blob:gitBlob(raw)})
             return nil
         })
-        if err!=nil{return nil,err}
+        if err!=nil{return nil,captureFailureInputs}
     }
-    if len(result)!=185{return nil,errCapture}
+    if len(result)!=185{return nil,captureFailureInputs}
     sort.Slice(result,func(i,j int)bool{return result[i].Path<result[j].Path})
     return result,nil
 }

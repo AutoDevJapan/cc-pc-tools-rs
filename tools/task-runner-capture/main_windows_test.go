@@ -7,6 +7,7 @@ import (
     "encoding/binary"
     "encoding/json"
     "errors"
+    "fmt"
     "io"
     "net/http"
     "os"
@@ -143,6 +144,40 @@ func TestInventoryRequiresCompleteFixedNamespace(t *testing.T) {
     records,err:=captureInventory(root);if err!=nil||len(records)!=185{t.Fatalf("complete fixture: %v",err)}
     if err=os.WriteFile(filepath.Join(dir,"late.go"),[]byte("package main\n"),0600);err!=nil{t.Fatal(err)}
     if _,err=captureInventory(root);err==nil{t.Fatal("added input accepted")}
+}
+
+func TestInventoryFailuresReportOnlySourceInputs(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "synthetic-private-root")
+	module := filepath.Join(root, "unattended-runner")
+	_, err := os.Lstat(module)
+	var pathError *os.PathError
+	if !errors.As(err, &pathError) || !errors.Is(err, os.ErrNotExist) || pathError.Path != module || !filepath.IsAbs(pathError.Path) {
+		t.Fatal("fixture did not produce a filesystem error with an absolute path")
+	}
+
+	check := func(t *testing.T) {
+		t.Helper()
+		records, err := captureInventory(root)
+		if records != nil || err == nil {
+			t.Fatal("invalid source inventory was accepted")
+		}
+		preflight := fmt.Sprintf("read-only source checks: %v", err)
+		if strings.Contains(preflight, root) {
+			t.Error("preflight diagnostic retained the synthetic absolute path")
+		}
+		if err != captureFailureInputs || preflight != "read-only source checks: source_inputs" {
+			t.Error("preflight diagnostic was not the fixed source_inputs label")
+		}
+		var out bytes.Buffer
+		if code := reportCaptureFailure(&out, err); code != 1 || out.String() != "task_runner_capture_failed=source_inputs\n" {
+			t.Error("capture diagnostic was not the fixed source_inputs label")
+		}
+	}
+	t.Run("read-failure", check)
+	if err := os.MkdirAll(module, 0700); err != nil {
+		t.Fatal("cannot create empty inventory fixture")
+	}
+	t.Run("incomplete-inventory", check)
 }
 
 func TestExclusiveReceiptsDoNotOverwrite(t *testing.T) {

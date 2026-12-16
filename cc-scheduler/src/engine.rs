@@ -6,13 +6,6 @@ use crate::{
 };
 use cc_job_policy::{cancellation, todo_wait};
 use crate::admission::{Observation, Reason as AdmissionReason, Stage as AdmissionStage};
-fn todo_store_error(error: cc_job_policy::todo_store::Error) -> Error {
-    match error {
-        cc_job_policy::todo_store::Error::TooLarge => Error("todo_store_too_large: limit 64 MiB"),
-        cc_job_policy::todo_store::Error::InvalidJson(_) => Error("todo_store_invalid_json"),
-        cc_job_policy::todo_store::Error::Io(e) => e.into(),
-    }
-}
 fn invalid_subwork(error: &str, stage: &'static str) -> Error {
     // Emit only fixed classifications. Never print a store value or an
     // unrecognized error, and preserve the caller's existing failure code.
@@ -266,12 +259,13 @@ impl<B: Backend> Scheduler<B> {
         }
         let root = db["items"].as_array().and_then(|items| items.iter().find(|row| row["id"] == *id))
             .map(|row| db["projects"][s(&row["project"])].clone()).unwrap_or(Value::Null);
-        let row = db["items"]
-            .as_array_mut()
+        let index = db["items"]
+            .as_array()
             .ok_or(Error("ValueError"))?
-            .iter_mut()
-            .find(|row| row["id"] == *id)
+            .iter()
+            .position(|row| row["id"] == *id)
             .ok_or(Error("ValueError"))?;
+        let row = &mut db["items"][index];
         let before = row.clone();
         action(row);
         if *row == before {
@@ -299,9 +293,9 @@ impl<B: Backend> Scheduler<B> {
             crate::question_continuation::record(&before, row, &root, operation);
         }
         row["updated"] = json!(chrono::Local::now().format("%Y-%m-%d %H:%M").to_string());
-        let out = row.clone();
-        cc_job_policy::todo_store::check_size(encode(&db, 1).len()).map_err(todo_store_error)?;
-        write_json(&self.todo_path, &db, 1)?;
+        let snapshot = cc_job_policy::todo_store::write_snapshot(&self.todo_path, &db)
+            .map_err(todo_store_error)?;
+        let out = snapshot["items"][index].clone();
         // Capture only the control projection after a successful normal write,
         // while this same todo.lock still pins the written row and root.
         if let Some(updates) = self.admission_updates.as_mut() {
@@ -880,8 +874,6 @@ impl<B: Backend> Scheduler<B> {
                 && projects[s(&item["project"])] == snapshot["projects"][s(&item["project"])]
         });
         if !released.is_empty() {
-            cc_job_policy::todo_store::check_size(encode(&db, 1).len())
-                .map_err(todo_store_error)?;
             write_json(&self.todo_path, &db, 1)?;
             self.report["dependencies_released"] = json!(released);
         }

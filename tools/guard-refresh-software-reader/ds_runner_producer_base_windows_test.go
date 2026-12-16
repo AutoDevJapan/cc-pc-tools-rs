@@ -33,7 +33,7 @@ func TestDSRunnerProducerBaseChecksCurrentHistory(t *testing.T) {
 		{"diverged", descendant, "diverged", base, base, http.StatusOK, "ds_runner_producer_compare_mismatch", false},
 		{"previous-base", descendant, "ahead", dsRunnerPreviousProducerBase, base, http.StatusOK, "ds_runner_producer_compare_mismatch", false},
 		{"previous-merge-base", descendant, "ahead", base, dsRunnerPreviousProducerBase, http.StatusOK, "ds_runner_producer_compare_mismatch", false},
-		{"generation-three-no-common-ancestor", dsRunnerAdmittedCapture.Producer, "", "", "", http.StatusNotFound, "ds_runner_producer_compare_http_404", false},
+		{"generation-three-no-common-ancestor", "2afd2669e43d356d997e027ffdeb8a7d63d2b6b2", "", "", "", http.StatusNotFound, "ds_runner_producer_compare_http_404", false},
 		{"generation-four-no-common-ancestor", "051b1dd5c1562580f31ce1465f083722dd91a2a3", "", "", "", http.StatusNotFound, "ds_runner_producer_compare_http_404", false},
 	}
 	for _, test := range tests {

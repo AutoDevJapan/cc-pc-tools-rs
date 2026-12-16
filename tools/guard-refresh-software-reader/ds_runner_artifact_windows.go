@@ -18,8 +18,8 @@ import (
     "sync"
 )
 
-const dsRunnerSource = "ea56c94fc2820dc349316d15bea38b7f1ae85595"
-const dsRunnerSourceTree = "f9c9fce316d22f86517b7d766b7056ea0516fa29"
+const dsRunnerSource = "ce05531d712ed2c464760f78d93985db58a36d17"
+const dsRunnerSourceTree = "34a2c6550c2f9a0ee0b6ee42182d6bbd507a6f4e"
 const dsRunnerModuleTree = "d0d012463d11faec2b57efffc80e8c13366dd3fd"
 // The producer revision must be this fixed main commit or its descendant.
 // Check the five producer blobs at the capture's producer revision. Update the
@@ -30,17 +30,9 @@ const dsRunnerModule = "github.com/AutoDevJapan/cc-pc-tools-rs/unattended-runner
 var errDSRunnerEvidence = errors.New("ds_runner_capture_unqualified")
 var errDSRunnerCleanup = errors.New("ds_runner_cleanup_failed")
 
-// Capture generations. A generation is one formal capture of the fixed runner source.
-// Its hosted artifact has a fixed retention, so a generation is admitted for a limited time.
-// Generation 1 expired at 2026-11-17T00:12:39Z and generation 2 at 2026-11-18T03:16:58Z.
-// Their retired tuples remain below. Generation 3 remains the compiled tuple.
-// Its artifact expired on 2026-11-27T03:34:21Z, and its producer revision has
-// no common ancestor with this comparison base. The next admitted tuple must
-// come from a new capture with verified evidence.
-// These are expected capture bytes, not an issuer or an installed grant.
-// The authenticated/cryptographic constructor still verifies all material.
-// No CLI/JSON/env can replace this tuple or select another receipt.
-const dsRunnerCaptureGeneration = 3
+// Each generation identifies one formal publication of the fixed runner source.
+const dsRunnerCaptureGeneration = 5
+
 type dsRunnerCapturePin struct {
     Producer string
     WorkflowID, RunID, JobID, CheckRunID, ArtifactID int64
@@ -71,20 +63,49 @@ var dsRunnerRetiredCaptures = []dsRunnerRetiredCapture{
         ProofSHA:"8b45c02298028a114876d34c2ef6d1f33f578dbead3f2cfa272d3ad1c7cb8a4c",
         BundleSHA:"38470f1a09aa3f33466554e6ae42c8a18eddbb79b3b01739187c472de50bfe64",AttestationID:"68439001",
     }},
+    {Generation:3,ExpiredAt:"2026-11-27T03:34:21Z",Pin:dsRunnerCapturePin{
+        Producer:"2afd2669e43d356d997e027ffdeb8a7d63d2b6b2",
+        WorkflowID:419451709,RunID:44668468992,JobID:136063453021,CheckRunID:136063453021,ArtifactID:14598363233,Attempt:1,
+        ArchiveSHA:"27b901cdf27d8a59f276524471f1a099a1ea345eb1e6f7a153f1676efc1dfa62",
+        OutputSHA:"3b64239e3c154187a1f81e2afbff70ce6ca041d7b54532d3f09a81f3983fad95",
+        CaptureSHA:"9e6c7edb820ccc0e67199e6a18ca143167a91b3b25cdd6679b70e9b751d6e6ed",
+        ProofSHA:"572d33dbe62bc1d4e956d357d671366a614e69380743e14ca96d7c21f17bc0d0",
+        BundleSHA:"28b23c7086e6cbd3b3a37b424ba0fe7c25efdf69fbb35607dc080100ce53e66f",AttestationID:"69973705",
+    }},
+    // The generation 4 receipt is kept as a retirement record. Its bundle
+    // digest is unavailable here, and retirement uses only run-specific identities.
+    {Generation:4,ExpiredAt:"2026-12-09T08:35:03Z",Pin:dsRunnerCapturePin{
+        Producer:"051b1dd5c1562580f31ce1465f083722dd91a2a3",
+        WorkflowID:419451709,RunID:46842398044,JobID:143326048928,CheckRunID:143326048928,ArtifactID:15583958337,Attempt:1,
+        ArchiveSHA:"8313f012d36a74edc791e2cf06df51df6bea77e4ca18cf6f68c3b78bdac9c37f",
+        OutputSHA:"3b64239e3c154187a1f81e2afbff70ce6ca041d7b54532d3f09a81f3983fad95",
+        CaptureSHA:"2a138f970ea59d398ed5d1cc69c28080b0e208e5b1ee7ccfc8c63c4a38a6bfc2",
+        ProofSHA:"f201fe9c69463bcea8a1ae0a4977d75e917d45ce0b4dfbb40726dafae176ed54",
+        AttestationID:"75091627",
+    }},
 }
+
+// The reader verifies this sole capture pin with the normal authenticated
+// API and signature checks.
 var dsRunnerAdmittedCapture = dsRunnerCapturePin{
-    Producer:"2afd2669e43d356d997e027ffdeb8a7d63d2b6b2",
-    WorkflowID:419451709,RunID:44668468992,JobID:136063453021,CheckRunID:136063453021,ArtifactID:14598363233,Attempt:1,
-    ArchiveSHA:"27b901cdf27d8a59f276524471f1a099a1ea345eb1e6f7a153f1676efc1dfa62",
-    OutputSHA:"3b64239e3c154187a1f81e2afbff70ce6ca041d7b54532d3f09a81f3983fad95",
-    CaptureSHA:"9e6c7edb820ccc0e67199e6a18ca143167a91b3b25cdd6679b70e9b751d6e6ed",
-    ProofSHA:"572d33dbe62bc1d4e956d357d671366a614e69380743e14ca96d7c21f17bc0d0",
-    BundleSHA:"28b23c7086e6cbd3b3a37b424ba0fe7c25efdf69fbb35607dc080100ce53e66f",AttestationID:"69973705",
+	Producer:      "7f737b66b401f49658bee2793703d258c683d175",
+	WorkflowID:    419451709,
+	RunID:         49784971177,
+	JobID:         153377552213,
+	CheckRunID:    153377552213,
+	ArtifactID:    16992713510,
+	Attempt:       1,
+	ArchiveSHA:    "891c532ccf921a16874e82ed20063387fa8bc441d22272c603b72d7ce69bd7e9",
+	OutputSHA:     "a0996a1f7af077a4afb2e5a3735a2be57691b25f44ae283f44d49ac2e0dbc445",
+	CaptureSHA:    "776af40c75e55adb9e3bbcef516fa4c7922a37fcd36a0239461e1e3d6c81beb9",
+	ProofSHA:      "bf9f62730cda2e8e8dc42bf6a4d7edcf25f53f52abf5587be3c0ef3ac1a73e4a",
+	BundleSHA:     "e9ab83b51c77b403e1f2bbdcdb674548f136b0b791b132b592d609128a7b1506",
+	AttestationID: "82190857",
 }
+
 // A pin is retired when it reuses any run-specific identity of a retired capture, even if its
-// other fields were changed. The output digest is not compared: every generation so far built
-// the same executable from the same fixed source, so a new capture may legitimately carry a
-// retired output digest.
+// other fields changed. A new capture can reproduce an earlier executable, so the
+// output digest alone is insufficient to identify a retired publication.
 func dsRunnerPinRetired(p dsRunnerCapturePin) bool {
     for _,r:=range dsRunnerRetiredCaptures{
         q:=r.Pin

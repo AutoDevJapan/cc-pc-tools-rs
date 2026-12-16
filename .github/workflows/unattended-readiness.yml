@@ -191,6 +191,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      attestations: read
     if: github.event_name != 'workflow_dispatch' && github.repository == 'AutoDevJapan/cc-pc-tools-rs' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ${{ toJSON(github.event.repository.private) == 'false' && 'windows-2025' || fromJSON('["self-hosted","Windows","X64","cc-pc-tools-windows"]') }}
     # The expanded guard suite includes 333 top-level tests and serial real-Git
@@ -249,12 +250,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go build -trimpath .
           exit $LASTEXITCODE
-      # The artifact of the third formal capture is retained until 2026-11-27T03:34:21Z.
-      # Within ten minutes of that time this step fails instead of skipping. It is removed
-      # in the change that retires generation 3. The step of generation 2 was removed in
-      # dfc3e950 (2026-11-17T04:41:53Z), when its run was recorded and about 22.6 hours
-      # before its artifact expired, not after that deadline.
-      - name: Verify the third formal Task runner artifact while retained
+      - name: Verify the reviewed Task runner artifact while retained
         if: runner.environment == 'github-hosted'
         working-directory: tools/guard-refresh-software-reader
         shell: pwsh
@@ -263,12 +259,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $expiry = [DateTimeOffset]::Parse('2026-11-27T03:34:21Z')
-          if (($expiry - [DateTimeOffset]::UtcNow) -lt [TimeSpan]::FromMinutes(10)) {
-            Write-Output 'DS_RUNNER_H1_NOT_EXECUTED=retention_window'
-            Write-Output 'The actual H1 acceptance did not run, so this step fails instead of reporting a pass.'
-            exit 1
-          }
+          go test -mod=readonly -count=1 -v -timeout 1m -tags ds_runner_h1_acceptance -run '^TestDSRunnerH1RequiresBoundCaptureEvidence$' .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $lines = @(& go test -mod=readonly -count=1 -v -timeout 3m -tags ds_runner_h1_acceptance -run '^TestDSRunnerH1ActualBytesAndSigstore$' . 2>&1)
           $testExit = $LASTEXITCODE
           $lines | ForEach-Object { Write-Output $_ }
@@ -285,8 +277,9 @@ jobs:
           foreach ($name in $expected) {
             if (@($runs | Where-Object { $_.Groups[1].Value -ceq $name }).Count -ne 1 -or @($passes | Where-Object { $_.Groups[1].Value -ceq $name }).Count -ne 1) { throw 'A required actual H1 control is missing or duplicated.' }
           }
-          if ($output -notmatch 'DS_RUNNER_H1_ACTUAL=payload_proof_signature_root_SCT_tlog_verified; runtime_candidate=not_issued; installed=not_tested') { throw 'Actual H1 completion marker missing.' }
-          Write-Output 'DS_RUNNER_H1_ACCEPTANCE=generation_3_1_positive_7_negative_pass; normal_owner_issuer=not_tested; installed=not_tested'
+          $result = [regex]::Matches($output, '(?m)^[ \t]*ds_runner_h1_acceptance_windows_test\.go:[0-9]+: DS_RUNNER_H1_ACTUAL=payload_proof_signature_root_SCT_tlog_verified; runtime_candidate=not_issued; installed=not_tested; run=([1-9][0-9]*); artifact=([1-9][0-9]*); producer=([a-f0-9]{40})\r?$')
+          if ($result.Count -ne 1) { throw 'Actual H1 completion marker missing or duplicated.' }
+          Write-Output ('DS_RUNNER_H1_ACCEPTANCE=compiled_capture_1_positive_7_negative_pass; normal_owner_issuer=not_tested; installed=not_tested; run={0}; artifact={1}; producer={2}' -f $result[0].Groups[1].Value,$result[0].Groups[2].Value,$result[0].Groups[3].Value)
       - name: Verify the fixed public source archive
         working-directory: tools/guard-refresh-software-reader
         shell: pwsh

@@ -521,6 +521,18 @@ pub fn load(path: &Path) -> Result<Value> {
         Err(e) => Err(err(e)),
     }
 }
+/// Read a confirmed write's local view without a second CLI call or any
+/// remote request. An unprovable remote cache returns an error to the caller.
+pub fn read_confirmed_store(path: &Path) -> std::result::Result<Value, StoreError> {
+    let _lock = Lock::acquire_existing(&path.with_file_name("todo.lock"), Duration::ZERO)
+        .map_err(|error| StoreError::Io(std::io::Error::other(error)))?;
+    if cc_job_policy::todo_remote::has_cache_state(path) {
+        cc_job_policy::todo_store::read_confirmed_cache_after_lock(path)
+    } else {
+        read_store(path)
+    }
+}
+
 pub fn save(path: &Path, db: &Value) -> Result<()> {
     cc_job_policy::todo_store::write(path, db).map_err(err)
 }
@@ -1722,12 +1734,17 @@ pub fn run(cli: Cli, paths: &Paths, notifier: &mut dyn Notifier) -> Result<()> {
     }
     let _lock = Lock::acquire(&paths.lock, Duration::from_secs(30))?;
     let mut db = load(&paths.store)?;
+    if let Command::RestoreHistory { id, apply: true } = &cli.command {
+        let receipt = cc_job_policy::todo_history::restore_exact(&paths.store, &db, *id)?;
+        println!("{receipt}");
+        return Ok(());
+    }
     let before_rename =
         matches!(cli.command, Command::RenameProject { dry_run: false, .. }).then(|| db.clone());
     let output = execute(&mut db, &cli.command, paths)?;
     let unchanged_history = matches!(
         cli.command,
-        Command::ArchiveHistory { apply: true, .. } | Command::RestoreHistory { apply: true, .. }
+        Command::ArchiveHistory { apply: true, .. }
     ) && output
         .first()
         .and_then(|line| serde_json::from_str::<Value>(line).ok())
@@ -1774,7 +1791,11 @@ pub fn run(cli: Cli, paths: &Paths, notifier: &mut dyn Notifier) -> Result<()> {
             .map_err(err)?;
         file.sync_all().map_err(err)?;
     }
-    save(&paths.store, &db)?;
+    if matches!(cli.command, Command::ArchiveHistory { .. }) {
+        cc_job_policy::todo_store::write_exact(&paths.store, &db).map_err(err)?;
+    } else {
+        save(&paths.store, &db)?;
+    }
     for line in output {
         println!("{line}");
     }

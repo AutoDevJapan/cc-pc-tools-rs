@@ -196,45 +196,119 @@ func removeItemSize(tx *bolt.Tx, k []byte) error {
 	return tx.Bucket(bControl).Put(kItemSizes, total.bytes())
 }
 
-func fitsDocument(terms ...uint64) bool {
-	remaining := uint64(MaxDocumentBytes)
-	for _, term := range terms {
-		if term > remaining {
-			return false
+func (s documentSize) limitsExceeded() documentSize {
+	excess := func(size uint64) uint64 {
+		if size > MaxDocumentBytes {
+			return size - MaxDocumentBytes
 		}
-		remaining -= term
+		return 0
 	}
-	return true
+	return documentSize{Raw: excess(s.Raw), Compact: excess(s.Compact), Pretty: excess(s.Pretty)}
+}
+
+func (s documentSize) fits() bool {
+	return s.limitsExceeded() == (documentSize{})
+}
+
+// An archive must reduce an actual overflow. It can spend spare space in a
+// different representation, but cannot exceed its limit or worsen an overflow.
+func (s documentSize) reducesOverflow(proposed documentSize) bool {
+	before, after := s.limitsExceeded(), proposed.limitsExceeded()
+	return after != before && after.Raw <= before.Raw && after.Compact <= before.Compact && after.Pretty <= before.Pretty
 }
 
 func checkDocumentSize(tx *bolt.Tx, meta []byte) error {
-	root, err := object(meta)
-	if err != nil {
-		return err
-	}
-	root["items"] = json.RawMessage("[]")
-	base, err := measureJSON(encodeObject(root), 0)
-	if err != nil {
-		return err
-	}
 	total, err := decodeSize(tx.Bucket(bControl).Get(kItemSizes))
 	if err != nil {
 		return err
 	}
-	if total.Count == 0 {
-		if !fitsDocument(base.Raw) || !fitsDocument(base.Compact) || !fitsDocument(base.Pretty) {
-			return ErrDocumentTooLarge
-		}
-		return nil
+	return checkSizeWithTotals(meta, total)
+}
+
+// This check uses the same retained index and normalized metadata as a commit.
+// No item, revision, lease, or operation receipt is changed.
+func checkCandidateSize(tx *bolt.Tx, items []rawItem, deletes []int64, meta []byte) error {
+	size, err := candidateDocumentSize(tx, items, deletes, meta)
+	if err != nil {
+		return err
 	}
-	// Replacing [] adds item bytes and n-1 commas in raw/compact form. In
-	// pretty form each depth-two item adds its own indentation and separator;
-	// newline indentation inside each item is already included in its index.
-	if total.Count > MaxDocumentBytes/4 ||
-		!fitsDocument(base.Raw, total.Raw, total.Count-1) ||
-		!fitsDocument(base.Compact, total.Compact, total.Count-1) ||
-		!fitsDocument(base.Pretty, total.Pretty, total.Count*4, 1) {
+	if !size.fits() {
 		return ErrDocumentTooLarge
 	}
 	return nil
+}
+
+func candidateDocumentSize(tx *bolt.Tx, items []rawItem, deletes []int64, meta []byte) (documentSize, error) {
+	total, err := decodeSize(tx.Bucket(bControl).Get(kItemSizes))
+	if err != nil {
+		return documentSize{}, err
+	}
+	index := tx.Bucket(bItemSizes)
+	remove := func(id int64) error {
+		k := key(uint64(id))
+		prior := index.Get(k)
+		if prior == nil && tx.Bucket(bItems).Get(k) == nil {
+			return nil
+		}
+		size, err := decodeSize(prior)
+		if err != nil {
+			return err
+		}
+		total, err = subtractSize(total, size)
+		return err
+	}
+	for _, item := range items {
+		if err := remove(item.id); err != nil {
+			return documentSize{}, err
+		}
+		size, err := measureJSON(item.raw, 2)
+		if err != nil {
+			return documentSize{}, err
+		}
+		total, err = sumSize(total, size)
+		if err != nil {
+			return documentSize{}, err
+		}
+	}
+	for _, id := range deletes {
+		if err := remove(id); err != nil {
+			return documentSize{}, err
+		}
+	}
+	return documentSizeWithTotals(meta, total)
+}
+
+func checkSizeWithTotals(meta []byte, total documentSize) error {
+	size, err := documentSizeWithTotals(meta, total)
+	if err != nil {
+		return err
+	}
+	if !size.fits() {
+		return ErrDocumentTooLarge
+	}
+	return nil
+}
+
+func documentSizeWithTotals(meta []byte, total documentSize) (documentSize, error) {
+	if total.Count > MaxDocumentBytes/4 {
+		return documentSize{}, ErrDocumentTooLarge
+	}
+	root, err := object(meta)
+	if err != nil {
+		return documentSize{}, err
+	}
+	root["items"] = json.RawMessage("[]")
+	base, err := measureJSON(encodeObject(root), 0)
+	if err != nil {
+		return documentSize{}, err
+	}
+	base.Count = 0
+	if total.Count != 0 {
+		// Replace [] with items and commas. Pretty adds one newline and
+		// depth-two indentation per item; inner indent is already indexed.
+		base.Raw += total.Count - 1
+		base.Compact += total.Count - 1
+		base.Pretty += total.Count*4 + 1
+	}
+	return sumSize(base, total)
 }

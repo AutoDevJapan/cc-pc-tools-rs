@@ -89,7 +89,7 @@ fn todo_store_fault(error: cc_todo::StoreError) -> Fault {
             "共有ToDoが読取・保存の上限64MiB（67,108,864 bytes）を超えています。",
         ),
         cc_todo::StoreError::InvalidJson(_) => todo_invalid(),
-        cc_todo::StoreError::Io(_) => io_fault(),
+        cc_todo::StoreError::Io(_) | cc_todo::StoreError::History(_) => io_fault(),
     }
 }
 fn todo_write_fault(error: String) -> Fault {
@@ -495,8 +495,13 @@ impl Console {
         }
     }
     fn todos(&self) -> Result<Value> {
-        let v =
-            cc_todo::read_store(&self.paths.todo.join("todo.json")).map_err(todo_store_fault)?;
+        self.read_todos(cc_todo::read_store)
+    }
+    fn read_todos(
+        &self,
+        read: impl FnOnce(&Path) -> std::result::Result<Value, cc_todo::StoreError>,
+    ) -> Result<Value> {
+        let v = read(&self.paths.todo.join("todo.json")).map_err(todo_store_fault)?;
         if !v["projects"].is_object() || !v["items"].is_array() {
             return Err(todo_invalid());
         }
@@ -837,20 +842,45 @@ impl Console {
         let item_id = match id {
             Some(n) => n,
             None => output
-                .split_whitespace()
-                .last()
-                .and_then(|n| n.parse().ok())
+                .trim()
+                .strip_prefix("added ")
+                .and_then(|id| id.parse::<u64>().ok())
+                .filter(|id| *id > 0)
                 .ok_or_else(external)?,
         };
-        let db = self.todos()?;
-        let item = db["items"]
-            .as_array()
-            .ok_or_else(io_fault)?
-            .iter()
-            .find(|i| i["id"] == item_id)
-            .cloned()
-            .ok_or_else(external)?;
-        Ok(json!({"item":item}))
+        let done_note = v["note"].as_str().filter(|note| !note.is_empty());
+        let snapshot = if action == "done" {
+            self.read_todos(cc_todo::read_confirmed_store)
+        } else {
+            self.todos()
+        };
+        let readback = snapshot.and_then(|db| {
+            db["items"]
+                .as_array()
+                .and_then(|items| items.iter().find(|i| i["id"] == item_id))
+                .filter(|item| {
+                    action != "done"
+                        || (item["status"] == "done"
+                            && item["progress"] == 100
+                            && done_note.is_none_or(|note| item["note"] == note))
+                })
+                .cloned()
+                .ok_or_else(external)
+        });
+        match readback {
+            Ok(item) => Ok(json!({"item":item})),
+            // A successful CLI operation is already saved. Report only the
+            // fields it confirmed while the local cache is still catching up.
+            Err(_) if id.is_none() || action == "done" => {
+                let mut item = json!({"id": item_id});
+                if action == "done" {
+                    item["status"] = json!("done");
+                    item["progress"] = json!(100);
+                }
+                Ok(json!({"item":item,"cache_refresh_pending":true}))
+            }
+            Err(error) => Err(error),
+        }
     }
     fn initialize(&self, state: &mut QueueState, jobs: &[Value]) -> Result<()> {
         if state.initialized {
@@ -4806,6 +4836,9 @@ mod tests {
         pr_state: Mutex<String>,
         lose_receipt: Mutex<bool>,
         fail_todo: Mutex<bool>,
+        stale_cache_after_add: Mutex<bool>,
+        stale_cache_after_done: Mutex<bool>,
+        done_cache_marker: Mutex<Option<&'static str>>,
         fail_receipt_metadata: Mutex<bool>,
         stall_allow: Mutex<bool>,
         admission_remaining: Mutex<Option<usize>>,
@@ -4967,6 +5000,9 @@ mod tests {
             let mut db: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
             if args[0] == "add" {
                 let id = db["next_id"].as_u64().unwrap();
+                if *self.stale_cache_after_add.lock().unwrap() {
+                    return Ok(format!("added {id}"));
+                }
                 db["next_id"] = json!(id + 1);
                 let note = args
                     .iter()
@@ -4981,6 +5017,12 @@ mod tests {
                 return Ok(format!("added {id}"));
             }
             let id = args[1].parse::<u64>().unwrap();
+            if args[0] == "done" && *self.stale_cache_after_done.lock().unwrap() {
+                if let Some(marker) = *self.done_cache_marker.lock().unwrap() {
+                    fs::write(self.paths.todo.join(marker), b"fixture commit receipt").unwrap();
+                }
+                return Ok(String::new());
+            }
             let item = db["items"]
                 .as_array_mut()
                 .unwrap()
@@ -4995,6 +5037,9 @@ mod tests {
             });
             if args[0] == "block" {
                 item["note"] = json!(args[2]);
+            }
+            if args[0] == "done" {
+                item["progress"] = json!(100);
             }
             if let Some(i) = args.iter().position(|s| s == "--note") {
                 item["note"] = json!(args[i + 1]);
@@ -5041,6 +5086,7 @@ mod tests {
                 fs::create_dir_all(p).unwrap();
             }
             fs::write(paths.todo.join("todo.exe"), b"test substitute").unwrap();
+            fs::write(paths.todo.join("todo.lock"), b"").unwrap();
             fs::write(
                 paths.jobs.parent().unwrap().join("codex_jobs.exe"),
                 b"test substitute",
@@ -5062,6 +5108,9 @@ mod tests {
                 pr_state: Mutex::new("OPEN".into()),
                 lose_receipt: Mutex::new(false),
                 fail_todo: Mutex::new(false),
+                stale_cache_after_add: Mutex::new(false),
+                stale_cache_after_done: Mutex::new(false),
+                done_cache_marker: Mutex::new(None),
                 fail_receipt_metadata: Mutex::new(false),
                 stall_allow: Mutex::new(true),
                 admission_remaining: Mutex::new(None),
@@ -7746,6 +7795,105 @@ mod tests {
         }
         assert!(!f.console.paths.on().exists());
     }
+    #[test]
+    fn console_add_keeps_confirmed_receipt_while_cache_is_stale() {
+        let f = Fixture::new();
+        *f.fake.stale_cache_after_add.lock().unwrap() = true;
+        let before = f.console.todos().unwrap();
+        let result = f.console.api(
+            &Method::POST,
+            "todo/add",
+            json!({"project":"demo","title":"保存結果の確認"}),
+        ).unwrap();
+        assert_eq!(result, json!({"item":{"id":2},"cache_refresh_pending":true}));
+        assert_eq!(f.console.todos().unwrap(), before);
+        assert_eq!(f.fake.calls.lock().unwrap().iter()
+            .filter(|call| call.get(1).is_some_and(|operation| operation == "add")).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn console_done_reports_confirmed_completion_while_cache_is_stale() {
+        for status in ["todo", "done"] {
+            let f = Fixture::new();
+            let mut stale = f.console.todos().unwrap();
+            stale["items"][0]["status"] = json!(status);
+            stale["items"][0]["progress"] = json!(if status == "done" { 100 } else { 20 });
+            stale["items"][0]["note"] = json!("old note");
+            fs::write(f.console.paths.todo.join("todo.json"), stale.to_string()).unwrap();
+            *f.fake.stale_cache_after_done.lock().unwrap() = true;
+            let (code, result) = f
+                .http(
+                    Method::POST,
+                    "todo/done",
+                    r#"{"id":1,"note":"completed now"}"#,
+                )
+                .await;
+            assert_eq!(code, StatusCode::OK);
+            assert_eq!(
+                result["data"],
+                json!({"item":{"id":1,"status":"done","progress":100},"cache_refresh_pending":true})
+            );
+            assert_eq!(f.console.todos().unwrap(), stale);
+            let calls = f.fake.calls.lock().unwrap();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|call| call.get(1).is_some_and(|op| op == "done"))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn console_done_does_not_reuse_an_identical_stale_completion() {
+        for marker in ["todo.json.remote-pending", "todo.json.remote-invalid"] {
+            let f = Fixture::new();
+            let mut stale = f.console.todos().unwrap();
+            stale["items"][0]["status"] = json!("done");
+            stale["items"][0]["progress"] = json!(100);
+            stale["items"][0]["note"] = json!("completed");
+            stale["items"][0]["updated"] = json!("2000-01-01 00:00");
+            fs::write(f.console.paths.todo.join("todo.json"), stale.to_string()).unwrap();
+
+            let pending = f.console.paths.todo.join(marker);
+            *f.fake.done_cache_marker.lock().unwrap() = Some(marker);
+            *f.fake.stale_cache_after_done.lock().unwrap() = true;
+            assert!(!pending.exists());
+
+            let (code, result) = f
+                .http(Method::POST, "todo/done", r#"{"id":1,"note":"completed"}"#)
+                .await;
+            assert_eq!(code, StatusCode::OK);
+            assert_eq!(
+                result["data"],
+                json!({"item":{"id":1,"status":"done","progress":100},"cache_refresh_pending":true})
+            );
+            assert_eq!(f.console.todos().unwrap(), stale);
+            assert_eq!(fs::read(&pending).unwrap(), b"fixture commit receipt");
+            assert_eq!(
+                f.fake
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|call| call.get(1).is_some_and(|op| op == "done"))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn console_done_does_not_report_completion_if_the_command_fails() {
+        let f = Fixture::new();
+        *f.fake.fail_todo.lock().unwrap() = true;
+        let (code, result) = f.http(Method::POST, "todo/done", r#"{"id":1}"#).await;
+        assert_eq!(code, StatusCode::BAD_GATEWAY);
+        assert_eq!(result["ok"], false);
+        assert_eq!(f.console.todos().unwrap()["items"][0]["status"], "todo");
+    }
+
     #[test]
     fn exe_todo_is_preferred() {
         let f = Fixture::new();

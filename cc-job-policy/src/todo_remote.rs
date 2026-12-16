@@ -202,8 +202,8 @@ fn read_bridge_reply(reader: &mut impl BufRead, kind: ReplyKind) -> io::Result<O
                         _ => Err(serde::de::Error::custom("inconsistent note reply")),
                     })
                 }
-                ReplyKind::CapacityVersion => {
-                    serde_json::from_slice::<VersionReply>(&line).and_then(|reply| match reply {
+                ReplyKind::CapacityVersion => serde_json::from_slice::<VersionReply>(&line)
+                    .and_then(|reply| match reply {
                         VersionReply::Success(reply)
                             if reply.ok && valid_digest(&reply.version.state_id) =>
                         {
@@ -213,8 +213,7 @@ fn read_bridge_reply(reader: &mut impl BufRead, kind: ReplyKind) -> io::Result<O
                             Ok(json!({"ok":false,"error":reply.error}))
                         }
                         _ => Err(serde::de::Error::custom("inconsistent version reply")),
-                    })
-                }
+                    }),
             };
             reply
                 .map(Some)
@@ -268,9 +267,44 @@ fn valid_digest(value: &str) -> bool {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CacheRevision {
     revision: u64,
+    #[serde(default)]
     state_id: String,
     sha256: String,
+    #[serde(default)]
     bytes: u64,
+}
+
+fn pending_cache_refresh(path: &Path) -> bool {
+    ["todo.json.remote-pending", "todo.json.remote-invalid"]
+        .iter()
+        .any(|name| !marker_absent(&path.with_file_name(name)))
+}
+
+/// Include interrupted or legacy activation so readback cannot fall back to
+/// an unverified local row while a remote cache is being reconciled.
+pub fn has_cache_state(path: &Path) -> bool {
+    is_store(path)
+        && (pending_cache_refresh(path)
+            || ["todo.remote.json", "todo.json.remote-revision"]
+                .iter()
+                .any(|name| !marker_absent(&path.with_file_name(name))))
+}
+
+/// The caller holds the same local byte lock as the writer. This reads the
+/// installed cache generation without acquiring a remote lease or syncing.
+pub(crate) fn verified_confirmed_cache_after_lock(
+    path: &Path,
+) -> Result<Vec<u8>, crate::todo_store::Error> {
+    use crate::todo_store::Error;
+
+    if pending_cache_refresh(path) {
+        return Err(cache_mismatch());
+    }
+    if !enabled(path).map_err(Error::Io)? {
+        return Err(cache_mismatch());
+    }
+    let cache = cache_revision(path)?;
+    verified_cache_bytes(path, &cache)
 }
 
 /// The caller holds todo.lock. Return the same cache bytes verified against
@@ -283,11 +317,8 @@ pub(crate) fn verified_capacity_cache_after_lock(
     if !is_store(path) {
         return Ok(None);
     }
-    if ["todo.json.remote-pending", "todo.json.remote-invalid"]
-        .iter()
-        .any(|name| !marker_absent(&path.with_file_name(name)))
-    {
-        return Err(Error::Io(error("todo_remote_cache_revision_mismatch")));
+    if pending_cache_refresh(path) {
+        return Err(cache_mismatch());
     }
 
     let Some(cfg) = settings(path).map_err(Error::Io)? else {
@@ -321,17 +352,34 @@ fn verify_capacity_cache(
     path: &Path,
     version: impl FnOnce() -> io::Result<CacheVersion>,
 ) -> Result<Vec<u8>, crate::todo_store::Error> {
-    use crate::todo_store::{self, Error};
-    use sha2::{Digest, Sha256};
+    use crate::todo_store::Error;
 
-    let mismatch = || Error::Io(error("todo_remote_cache_revision_mismatch"));
-    let cache_io = |err: io::Error| {
-        if err.kind() == io::ErrorKind::NotFound {
-            Error::Io(error("todo_remote_cache_unavailable"))
-        } else {
-            Error::Io(err)
-        }
-    };
+    let cache = cache_revision(path)?;
+    if cache.state_id.is_empty() || cache.bytes == 0 {
+        return Err(cache_mismatch());
+    }
+    let remote = version().map_err(Error::Io)?;
+    if cache.revision != remote.revision || cache.state_id != remote.state_id {
+        return Err(cache_mismatch());
+    }
+    verified_cache_bytes(path, &cache)
+}
+
+fn cache_mismatch() -> crate::todo_store::Error {
+    crate::todo_store::Error::Io(error("todo_remote_cache_revision_mismatch"))
+}
+
+fn cache_io(err: io::Error) -> crate::todo_store::Error {
+    crate::todo_store::Error::Io(if err.kind() == io::ErrorKind::NotFound {
+        error("todo_remote_cache_unavailable")
+    } else {
+        err
+    })
+}
+
+fn cache_revision(path: &Path) -> Result<CacheRevision, crate::todo_store::Error> {
+    use crate::todo_store::{self, Error};
+
     let mut sidecar = Vec::new();
     File::open(path.with_file_name("todo.json.remote-revision"))
         .map_err(cache_io)?
@@ -339,27 +387,33 @@ fn verify_capacity_cache(
         .read_to_end(&mut sidecar)
         .map_err(Error::Io)?;
     if sidecar.len() > 4096 {
-        return Err(mismatch());
+        return Err(cache_mismatch());
     }
-    let cache: CacheRevision = serde_json::from_slice(&sidecar).map_err(|_| mismatch())?;
-    if !valid_digest(&cache.state_id)
+    let cache: CacheRevision = serde_json::from_slice(&sidecar).map_err(|_| cache_mismatch())?;
+    if (!cache.state_id.is_empty() && !valid_digest(&cache.state_id))
         || !valid_digest(&cache.sha256)
-        || cache.bytes == 0
         || cache.bytes > todo_store::MAX_BYTES as u64
     {
-        return Err(mismatch());
+        return Err(cache_mismatch());
     }
+    Ok(cache)
+}
 
-    let remote = version().map_err(Error::Io)?;
-    if cache.revision != remote.revision || cache.state_id != remote.state_id {
-        return Err(mismatch());
-    }
+fn verified_cache_bytes(
+    path: &Path,
+    cache: &CacheRevision,
+) -> Result<Vec<u8>, crate::todo_store::Error> {
+    use crate::todo_store::{self, Error};
+    use sha2::{Digest, Sha256};
+
     let bytes = todo_store::read_bytes(path).map_err(|err| match err {
         Error::Io(err) => cache_io(err),
         other => other,
     })?;
-    if bytes.len() as u64 != cache.bytes || format!("{:x}", Sha256::digest(&bytes)) != cache.sha256 {
-        return Err(mismatch());
+    if (cache.bytes != 0 && bytes.len() as u64 != cache.bytes)
+        || format!("{:x}", Sha256::digest(&bytes)) != cache.sha256
+    {
+        return Err(cache_mismatch());
     }
     Ok(bytes)
 }
@@ -390,7 +444,10 @@ fn capacity_version(cfg: &Settings, path: &Path) -> io::Result<CacheVersion> {
     if !clean_exit {
         return Err(error("todo_remote_bridge_unavailable"));
     }
-    if !matches!(bridge.replies.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
+    if !matches!(
+        bridge.replies.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ) {
         return Err(error("todo_remote_invalid_control_reply"));
     }
     serde_json::from_value(reply["version"].clone())
@@ -430,10 +487,12 @@ impl Guard {
         let key = key(&cache)?;
         let mut bridge = Bridge::spawn(&cfg)?;
         let cache = std::path::absolute(cache)?;
-        bridge.request(
-            json!({"op":"begin","cachePath":cache}),
+        let ready = bridge.exchange_value(
+            json!({"op":"begin","cachePath":cache,"wantCapabilities":true}),
             Duration::from_secs(75),
         )?;
+        bridge.capacity_check = ready["capacityCheck"] == true;
+        bridge.history_assets = ready["historyAssets"] == true;
         let bridge = Arc::new(Mutex::new(bridge));
         let mut registry = sessions()
             .lock()
@@ -460,28 +519,73 @@ impl Drop for Guard {
     }
 }
 
-/// Returns true after a confirmed remote commit. A deferred cache refresh is
-/// recorded by the bridge and never turns that confirmed domain result into failure.
-/// A configured remote store without its live guard is always an error.
-pub fn commit(path: &Path, bytes: &[u8]) -> io::Result<bool> {
+fn writer(path: &Path) -> io::Result<Option<Shared>> {
     if !is_store(path) {
-        return Ok(false);
+        return Ok(None);
     }
     let active = sessions()
         .lock()
         .map_err(|_| error("todo_remote_registry_poisoned"))?
         .get(&key(path)?)
         .cloned();
-    let Some(active) = active else {
-        return if enabled(path)? {
-            Err(error("todo_remote_guard_required"))
-        } else {
-            Ok(false)
-        };
+    if active.is_none() && enabled(path)? {
+        return Err(error("todo_remote_guard_required"));
+    }
+    Ok(active)
+}
+
+pub(crate) fn require_guard_for_archive(path: &Path) -> io::Result<()> {
+    writer(path).map(|_| ())
+}
+
+#[derive(Debug)]
+struct ArchiveRequired;
+impl std::fmt::Display for ArchiveRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("todo_remote_archive_required")
+    }
+}
+impl std::error::Error for ArchiveRequired {}
+
+pub(crate) fn archive_required(e: &io::Error) -> bool {
+    e.get_ref()
+        .is_some_and(|cause| cause.is::<ArchiveRequired>())
+}
+
+/// Local/legacy writers use their existing limit checks. A current bridge can
+/// check the projected candidate under the same lease before publishing assets.
+pub(crate) fn candidate_fits(path: &Path, bytes: &[u8]) -> io::Result<bool> {
+    let Some(active) = writer(path)? else {
+        return Ok(true);
     };
     let mut bridge = active
         .lock()
         .map_err(|_| error("todo_remote_session_poisoned"))?;
+    if !bridge.capacity_check {
+        return Ok(true);
+    }
+    match submit_candidate(path, bytes, &mut bridge, "check-capacity") {
+        Ok(()) => Ok(true),
+        Err(e) if archive_required(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Returns true after a confirmed remote commit. A deferred cache refresh is
+/// recorded by the bridge and never turns that confirmed domain result into failure.
+/// A configured remote store without its live guard is always an error.
+pub fn commit(path: &Path, bytes: &[u8]) -> io::Result<bool> {
+    let Some(active) = writer(path)? else {
+        return Ok(false);
+    };
+    let mut bridge = active
+        .lock()
+        .map_err(|_| error("todo_remote_session_poisoned"))?;
+    submit_candidate(path, bytes, &mut bridge, "commit")?;
+    Ok(true)
+}
+
+fn submit_candidate(path: &Path, bytes: &[u8], bridge: &mut Bridge, op: &str) -> io::Result<()> {
     if bridge.failed {
         if bridge.unconfirmed {
             return Err(error("todo_remote_commit_unconfirmed"));
@@ -501,11 +605,58 @@ pub fn commit(path: &Path, bytes: &[u8]) -> io::Result<bool> {
     drop(file);
     let candidate = std::path::absolute(candidate)?;
     bridge.request(
-        json!({"op":"commit","documentPath":candidate}),
+        json!({"op":op,"documentPath":candidate}),
         Duration::from_secs(75),
-    )?;
-    Ok(true)
+    )
 }
+
+pub(crate) fn fetch_history_asset(
+    path: &Path,
+    id: i64,
+    sha: &str,
+    bytes: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    let Some(active) = writer(path)? else {
+        return Ok(None);
+    };
+    let mut bridge = active
+        .lock()
+        .map_err(|_| error("todo_remote_session_poisoned"))?;
+    if !bridge.history_assets {
+        return Ok(None);
+    }
+    if bridge.failed
+        || id <= 0
+        || !valid_digest(sha)
+        || bytes == 0
+        || bytes > crate::todo_store::MAX_BYTES
+    {
+        return Err(error("todo_remote_invalid_history_request"));
+    }
+    bridge
+        .expected_asset
+        .store(bytes, std::sync::atomic::Ordering::Release);
+    let request = json!({"op":"history-asset","itemId":id,"sha256":sha,"bytes":bytes});
+    let result = (|| {
+        let input = bridge
+            .input
+            .as_mut()
+            .ok_or_else(|| error("todo_remote_bridge_closed"))?;
+        Bridge::send(input.as_mut(), request)?;
+        bridge
+            .receive_response(Duration::from_secs(75))?
+            .asset
+            .ok_or_else(|| error("todo_remote_history_asset_mismatch"))
+    })();
+    bridge
+        .expected_asset
+        .store(0, std::sync::atomic::Ordering::Release);
+    if result.is_err() {
+        bridge.failed = true;
+    }
+    result.map(Some)
+}
+
 struct Candidate(PathBuf);
 impl Drop for Candidate {
     fn drop(&mut self) {
@@ -565,13 +716,54 @@ fn spawn_standard_bridge(
     Ok((child, input, Box::new(stdout)))
 }
 
+struct BridgeReply {
+    control: Value,
+    asset: Option<Vec<u8>>,
+}
+
+fn read_bridge_frame(
+    stdout: &mut impl BufRead,
+    kind: ReplyKind,
+    expected_asset: &std::sync::atomic::AtomicUsize,
+) -> io::Result<Option<BridgeReply>> {
+    let Some(control) = read_bridge_reply(stdout, kind)? else {
+        return Ok(None);
+    };
+    let asset = if let Some(bytes) = control.get("assetBytes") {
+        let expected = expected_asset.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if !matches!(kind, ReplyKind::Control)
+            || control["ok"] != true
+            || expected == 0
+            || expected > crate::todo_store::MAX_BYTES
+            || bytes.as_u64() != Some(expected as u64)
+        {
+            return Err(error("todo_remote_invalid_control_reply"));
+        }
+        let mut raw = Vec::with_capacity(expected);
+        stdout
+            .take(expected as u64)
+            .read_to_end(&mut raw)
+            .map_err(|_| error("todo_remote_bridge_read_failed"))?;
+        if raw.len() != expected {
+            return Err(error("todo_remote_bridge_read_failed"));
+        }
+        Some(raw)
+    } else {
+        None
+    };
+    Ok(Some(BridgeReply { control, asset }))
+}
+
 struct Bridge {
     child: Option<BridgeChild>,
     input: Option<BridgeInput>,
-    replies: mpsc::Receiver<io::Result<Value>>,
+    replies: mpsc::Receiver<io::Result<BridgeReply>>,
     reader: Option<JoinHandle<()>>,
     failed: bool,
     unconfirmed: bool,
+    capacity_check: bool,
+    history_assets: bool,
+    expected_asset: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl Bridge {
     fn spawn(cfg: &Settings) -> io::Result<Self> {
@@ -591,11 +783,13 @@ impl Bridge {
             _ => spawn_standard_bridge(cfg)?,
         };
         let (send, replies) = mpsc::channel();
+        let expected_asset = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reader_expectation = expected_asset.clone();
         let reader = thread::Builder::new().spawn(move || {
             let mut stdout = BufReader::new(stdout);
             let mut received_version = false;
             loop {
-                let result = match read_bridge_reply(&mut stdout, kind) {
+                let result = match read_bridge_frame(&mut stdout, kind, &reader_expectation) {
                     Ok(None) => break,
                     Ok(Some(reply)) => Ok(reply),
                     Err(failure) => Err(failure),
@@ -624,10 +818,15 @@ impl Bridge {
             reader: Some(reader),
             failed: false,
             unconfirmed: false,
+            capacity_check: false,
+            history_assets: false,
+            expected_asset,
         })
     }
     fn request(&mut self, request: Value, timeout: Duration) -> io::Result<()> {
         let committing = request["op"] == "commit";
+        let sizing = self.capacity_check
+            && matches!(request["op"].as_str(), Some("commit" | "check-capacity"));
         let result = self.exchange(request, timeout).map_err(|e| {
             if committing
                 && matches!(
@@ -644,7 +843,8 @@ impl Bridge {
                 e
             }
         });
-        if result.is_err() {
+        let retryable_capacity = sizing && result.as_ref().err().is_some_and(archive_required);
+        if result.is_err() && !retryable_capacity {
             self.failed = true;
             self.unconfirmed = result
                 .as_ref()
@@ -673,11 +873,22 @@ impl Bridge {
             .map_err(|_| error("todo_remote_bridge_write_failed"))
     }
     fn receive(&self, timeout: Duration) -> io::Result<Value> {
-        let reply = self
+        let reply = self.receive_response(timeout)?;
+        if reply.asset.is_some() {
+            return Err(error("todo_remote_invalid_control_reply"));
+        }
+        Ok(reply.control)
+    }
+    fn receive_response(&self, timeout: Duration) -> io::Result<BridgeReply> {
+        let response = self
             .replies
             .recv_timeout(timeout)
             .map_err(|_| error("todo_remote_bridge_unavailable"))??;
+        let reply = &response.control;
         if reply["ok"] != true {
+            if reply["error"] == "todo_remote_archive_required" && self.capacity_check {
+                return Err(io::Error::other(ArchiveRequired));
+            }
             // Never repeat arbitrary helper stdout into a command's output.
             let code = match reply["error"].as_str().unwrap_or("") {
                 "todo_remote_http_401" => "todo_remote_http_401",
@@ -690,6 +901,8 @@ impl Bridge {
                 "todo_remote_network_failed" => "todo_remote_network_failed",
                 "todo_remote_invalid_response" => "todo_remote_invalid_response",
                 "todo_remote_document_too_large" => "todo_remote_document_too_large",
+                "todo_remote_history_asset_mismatch" => "todo_remote_history_asset_mismatch",
+                "todo_remote_invalid_history_request" => "todo_remote_invalid_history_request",
                 "todo_remote_commit_unconfirmed" => "todo_remote_commit_unconfirmed",
                 "todo_remote_cache_resync_required" => "todo_remote_cache_resync_required",
                 "todo_remote_committed_cache_refresh_required" => {
@@ -707,7 +920,7 @@ impl Bridge {
             };
             return Err(error(code));
         }
-        Ok(reply)
+        Ok(response)
     }
     fn close(&mut self) -> bool {
         let Some(child) = self.child.take() else {
@@ -792,6 +1005,34 @@ mod tests {
     }
 
     #[test]
+    fn history_frame_requires_the_requested_length_and_preserves_control_boundary() {
+        use std::sync::atomic::AtomicUsize;
+        let valid = b"{\"ok\":true,\"assetBytes\":3}\nabc{\"ok\":true}\n";
+        let mut reader = std::io::Cursor::new(valid);
+        let expectation = AtomicUsize::new(3);
+        let asset = read_bridge_frame(&mut reader, ReplyKind::Control, &expectation)
+            .unwrap()
+            .unwrap();
+        assert_eq!(asset.asset.as_deref(), Some(b"abc".as_slice()));
+        let next = read_bridge_frame(&mut reader, ReplyKind::Control, &expectation)
+            .unwrap()
+            .unwrap();
+        assert!(next.asset.is_none());
+        assert_eq!(next.control["ok"], true);
+        for (expected, bytes) in [
+            (0, valid.as_slice()),
+            (2, valid.as_slice()),
+            (3, b"{\"ok\":true,\"assetBytes\":3}\nab".as_slice()),
+        ] {
+            let mut source = std::io::Cursor::new(bytes);
+            assert!(
+                read_bridge_frame(&mut source, ReplyKind::Control, &AtomicUsize::new(expected))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn current_note_bridge_reader_preserves_valid_reply_and_control_cap() {
         let projection = note_projection();
         let raw = json!({"ok":true,"currentNote":projection}).to_string();
@@ -823,10 +1064,14 @@ mod tests {
     #[test]
     fn capacity_version_requires_one_explicit_identity_and_newline() {
         let state = "a".repeat(64);
-        let frame = format!("{{\"ok\":true,\"version\":{{\"revision\":0,\"stateId\":\"{state}\"}}}}\n");
-        let reply = read_bridge_reply(&mut std::io::Cursor::new(&frame), ReplyKind::CapacityVersion)
-            .unwrap()
-            .unwrap();
+        let frame =
+            format!("{{\"ok\":true,\"version\":{{\"revision\":0,\"stateId\":\"{state}\"}}}}\n");
+        let reply = read_bridge_reply(
+            &mut std::io::Cursor::new(&frame),
+            ReplyKind::CapacityVersion,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(reply["version"]["revision"], 0);
         for malformed in [
             frame.trim_end().to_string(),
@@ -842,7 +1087,11 @@ mod tests {
             frame.replace('\n', "{}\n"),
         ] {
             assert!(
-                read_bridge_reply(&mut std::io::Cursor::new(malformed), ReplyKind::CapacityVersion).is_err()
+                read_bridge_reply(
+                    &mut std::io::Cursor::new(malformed),
+                    ReplyKind::CapacityVersion
+                )
+                .is_err()
             );
         }
     }
@@ -864,14 +1113,29 @@ mod tests {
             "bytes": source.len(),
         });
         let revision = 9007199254740993;
-        let version = || Ok(CacheVersion { revision, state_id: state.clone() });
+        let version = || {
+            Ok(CacheVersion {
+                revision,
+                state_id: state.clone(),
+            })
+        };
         fs::write(&sidecar, metadata.to_string()).unwrap();
-        assert_eq!(verify_capacity_cache(&path, version).unwrap().as_slice(), source);
-        let mismatch = verify_capacity_cache(&path, || Ok(CacheVersion {
-            revision,
-            state_id: "b".repeat(64),
-        })).unwrap_err();
-        assert!(mismatch.to_string().contains("todo_remote_cache_revision_mismatch"));
+        assert_eq!(
+            verify_capacity_cache(&path, version).unwrap().as_slice(),
+            source
+        );
+        let mismatch = verify_capacity_cache(&path, || {
+            Ok(CacheVersion {
+                revision,
+                state_id: "b".repeat(64),
+            })
+        })
+        .unwrap_err();
+        assert!(
+            mismatch
+                .to_string()
+                .contains("todo_remote_cache_revision_mismatch")
+        );
         metadata.as_object_mut().unwrap().remove("bytes");
         fs::write(&sidecar, metadata.to_string()).unwrap();
         assert!(
@@ -881,12 +1145,59 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_cache_reads_only_installed_bytes_without_a_bridge() {
+        use sha2::{Digest, Sha256};
+
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("todo.json");
+        let sidecar = path.with_file_name("todo.json.remote-revision");
+        fs::write(
+            path.with_file_name("todo.remote.json"),
+            json!({
+                "bridge": home.path().join("bridge-must-not-run"),
+                "credentials": home.path().join("unneeded-credentials"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let source = b"{\"items\":[]}";
+        fs::write(&path, source).unwrap();
+        let mut metadata = json!({
+            "revision": 9007199254740993u64,
+            "stateId": "a".repeat(64),
+            "sha256": format!("{:x}", Sha256::digest(source)),
+            "bytes": source.len(),
+        });
+        fs::write(&sidecar, metadata.to_string()).unwrap();
+        assert_eq!(verified_confirmed_cache_after_lock(&path).unwrap(), source);
+        for name in ["todo.json.remote-pending", "todo.json.remote-invalid"] {
+            let marker = path.with_file_name(name);
+            fs::write(&marker, b"owned sidecar placeholder").unwrap();
+            assert!(verified_confirmed_cache_after_lock(&path).is_err());
+            assert_eq!(fs::read(&marker).unwrap(), b"owned sidecar placeholder");
+            fs::remove_file(marker).unwrap();
+        }
+        fs::write(&path, b"{\"items\":{}}").unwrap();
+        assert!(verified_confirmed_cache_after_lock(&path).is_err());
+        fs::write(&path, source).unwrap();
+        let fields = metadata.as_object_mut().unwrap();
+        fields.remove("stateId");
+        fields.remove("bytes");
+        fs::write(&sidecar, metadata.to_string()).unwrap();
+        assert_eq!(verified_confirmed_cache_after_lock(&path).unwrap(), source);
+    }
+
+    #[test]
     fn capacity_cache_pending_or_invalid_never_enters_local_mode() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("todo.json");
         assert!(verified_capacity_cache_after_lock(&path).unwrap().is_none());
 
-        for name in ["todo.json.remote-pending", "todo.json.remote-invalid", "todo.json.remote-revision"] {
+        for name in [
+            "todo.json.remote-pending",
+            "todo.json.remote-invalid",
+            "todo.json.remote-revision",
+        ] {
             let marker = home.path().join(name);
             fs::write(&marker, b"not read as data").unwrap();
             assert!(verified_capacity_cache_after_lock(&path).is_err());

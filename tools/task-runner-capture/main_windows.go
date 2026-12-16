@@ -30,13 +30,68 @@ import (
 
 const repositoryID = "1406818713"
 const jobKey = "task-runner-capture"
-const runnerSource = "ea56c94fc2820dc349316d15bea38b7f1ae85595"
-const runnerTree = "f9c9fce316d22f86517b7d766b7056ea0516fa29"
+const runnerSource = "ce05531d712ed2c464760f78d93985db58a36d17"
+const runnerTree = "34a2c6550c2f9a0ee0b6ee42182d6bbd507a6f4e"
 const runnerModuleTree = "d0d012463d11faec2b57efffc80e8c13366dd3fd"
 const sourceLimit = 8 << 20
 const totalLimit = 64 << 20
 
 var errCapture = errors.New("task_runner_capture_unavailable")
+
+type captureFailureCode uint8
+
+const (
+	captureFailureUnknown captureFailureCode = iota
+	captureFailureEnvironment
+	captureFailureJobBefore
+	captureFailureCheckout
+	captureFailureAncestry
+	captureFailureInputs
+	captureFailureGraph
+	captureFailureToolchain
+	captureFailurePrepare
+	captureFailureCompile
+	captureFailureBinary
+	captureFailureAfter
+	captureFailureExport
+	captureFailureJobAfter
+	captureFailureEvidence
+	captureFailureOutput
+)
+
+var captureFailureLabels = [...]string{
+	captureFailureUnknown:     "unknown",
+	captureFailureEnvironment: "environment",
+	captureFailureJobBefore:   "job_before",
+	captureFailureCheckout:    "source_checkout",
+	captureFailureAncestry:    "source_ancestry",
+	captureFailureInputs:      "source_inputs",
+	captureFailureGraph:       "build_graph",
+	captureFailureToolchain:   "toolchain_observation",
+	captureFailurePrepare:     "build_prepare",
+	captureFailureCompile:     "compile",
+	captureFailureBinary:      "compiled_binary",
+	captureFailureAfter:       "source_after",
+	captureFailureExport:      "output_export",
+	captureFailureJobAfter:    "job_after",
+	captureFailureEvidence:    "evidence_write",
+	captureFailureOutput:      "workflow_output",
+}
+
+func (code captureFailureCode) Error() string {
+	if int(code) >= len(captureFailureLabels) {
+		return captureFailureLabels[captureFailureUnknown]
+	}
+	return captureFailureLabels[code]
+}
+
+// Write only a fixed failure label to the Actions log. Underlying errors can
+// contain paths, environment values, HTTP responses or tool output.
+func reportCaptureFailure(out io.Writer, err error) int {
+	code, _ := err.(captureFailureCode)
+	_, _ = io.WriteString(out, "task_runner_capture_failed="+code.Error()+"\n")
+	return 1
+}
 
 type captureEnv struct {
     workspace, runnerRoot, workflowSource, event string
@@ -130,9 +185,9 @@ func captureInventory(root string) ([]sourceRecord,error) {
             result=append(result,sourceRecord{Path:relative,Size:int64(len(raw)),SHA:hashBytes(raw),Blob:gitBlob(raw)})
             return nil
         })
-        if err!=nil{return nil,err}
+        if err!=nil{return nil,captureFailureInputs}
     }
-    if len(result)!=185{return nil,errCapture}
+    if len(result)!=185{return nil,captureFailureInputs}
     sort.Slice(result,func(i,j int)bool{return result[i].Path<result[j].Path})
     return result,nil
 }
@@ -200,67 +255,72 @@ type sourceProof struct {
 }
 
 func before(ctx context.Context,e captureEnv,out io.Writer) error {
-    token:=os.Getenv("GH_TOKEN");if token==""{return errCapture}
+    token:=os.Getenv("GH_TOKEN");if token==""{return captureFailureJobBefore}
     client:=&http.Client{Timeout:20*time.Second,CheckRedirect:func(*http.Request,[]*http.Request)error{return errCapture}}
-    jobID,err:=resolveJobID(ctx,e,token,client);if err!=nil{return errCapture}
-    first,err:=collectBefore(ctx,e);if err!=nil{return errCapture}
+    jobID,err:=resolveJobID(ctx,e,token,client);if err!=nil{return captureFailureJobBefore}
+    first,err:=collectBefore(ctx,e);if err!=nil{return err}
     base:=filepath.Join(os.Getenv("RUNNER_TEMP"),"task-runner-capture")
-    if err=os.Mkdir(base,0700);err!=nil{return errCapture}
+    if err=os.Mkdir(base,0700);err!=nil{return captureFailurePrepare}
     runDir:=filepath.Join(base,strconv.FormatInt(e.runID,10));attemptDir:=filepath.Join(runDir,strconv.Itoa(e.attempt));dir:=filepath.Join(attemptDir,strconv.FormatInt(jobID,10))
-    for _,name:=range []string{runDir,attemptDir,dir} {if err=os.Mkdir(name,0700);err!=nil{return errCapture}}
-    beforeRaw,err:=json.Marshal(first);if err!=nil{return errCapture}
-    if err=writeExclusive(filepath.Join(attemptDir,"source-before.json"),beforeRaw);err!=nil{return errCapture}
-    tempOutput:=filepath.Join(attemptDir,"runner-build.exe");if _,err=os.Lstat(tempOutput);!errors.Is(err,os.ErrNotExist){return errCapture}
-    command,err:=captureCommandFor(tempOutput);if err!=nil{return errCapture}
-    canonicalCommand,err:=canonicalCaptureCommand(command,tempOutput);if err!=nil||!reflect.DeepEqual(canonicalCommand,first.CompileCommand){return errCapture}
+    for _,name:=range []string{runDir,attemptDir,dir} {if err=os.Mkdir(name,0700);err!=nil{return captureFailurePrepare}}
+    beforeRaw,err:=json.Marshal(first);if err!=nil{return captureFailurePrepare}
+    if err=writeExclusive(filepath.Join(attemptDir,"source-before.json"),beforeRaw);err!=nil{return captureFailurePrepare}
+    tempOutput:=filepath.Join(attemptDir,"runner-build.exe");if _,err=os.Lstat(tempOutput);!errors.Is(err,os.ErrNotExist){return captureFailurePrepare}
+    command,err:=captureCommandFor(tempOutput);if err!=nil{return captureFailurePrepare}
+    canonicalCommand,err:=canonicalCaptureCommand(command,tempOutput);if err!=nil||!reflect.DeepEqual(canonicalCommand,first.CompileCommand){return captureFailurePrepare}
     // Before/after source checks are observations, not proof of an immutable
     // toolchain or a substitute for the later attestation and review gates.
-    buildOut,err:=runFixed(ctx,filepath.Join(e.runnerRoot,command.Directory),command.Executable,command.Arguments...);clear(buildOut);if err!=nil{return errCapture}
-    file,err:=os.Open(tempOutput);if err!=nil{return errCapture}
-    info,statErr:=file.Stat();if statErr!=nil||!info.Mode().IsRegular()||info.Size()<1||info.Size()>32<<20 {_=file.Close();return errCapture}
-    raw,readErr:=io.ReadAll(io.LimitReader(file,32<<20+1));if readErr!=nil||int64(len(raw))!=info.Size()||!validRunnerPE(raw){_=file.Close();clear(raw);return errCapture}
-    peFile,peErr:=pe.NewFile(bytes.NewReader(raw));if peErr!=nil||peFile.FileHeader.Machine!=pe.IMAGE_FILE_MACHINE_AMD64 {clear(raw);_=file.Close();return errCapture};_ = peFile.Close()
-    build,buildErr:=buildinfo.Read(bytes.NewReader(raw));if buildErr!=nil||build.Path!="github.com/AutoDevJapan/cc-pc-tools-rs/unattended-runner" {clear(raw);_=file.Close();return errCapture}
-    settings:=map[string]string{};for _,v:=range build.Settings {if _,exists:=settings[v.Key];exists {clear(raw);_=file.Close();return errCapture};settings[v.Key]=v.Value}
-    if settings["vcs.revision"]!=runnerSource||settings["vcs.modified"]!="false"||settings["GOOS"]!="windows"||settings["GOARCH"]!="amd64"||settings["-trimpath"]!="true" {clear(raw);_=file.Close();return errCapture}
+    buildOut,err:=runFixed(ctx,filepath.Join(e.runnerRoot,command.Directory),command.Executable,command.Arguments...);clear(buildOut);if err!=nil{return captureFailureCompile}
+    file,err:=os.Open(tempOutput);if err!=nil{return captureFailureBinary}
+    info,statErr:=file.Stat();if statErr!=nil||!info.Mode().IsRegular()||info.Size()<1||info.Size()>32<<20 {_=file.Close();return captureFailureBinary}
+    raw,readErr:=io.ReadAll(io.LimitReader(file,32<<20+1));if readErr!=nil||int64(len(raw))!=info.Size()||!validRunnerPE(raw){_=file.Close();clear(raw);return captureFailureBinary}
+    peFile,peErr:=pe.NewFile(bytes.NewReader(raw));if peErr!=nil||peFile.FileHeader.Machine!=pe.IMAGE_FILE_MACHINE_AMD64 {clear(raw);_=file.Close();return captureFailureBinary};_ = peFile.Close()
+    build,buildErr:=buildinfo.Read(bytes.NewReader(raw));if buildErr!=nil||build.Path!="github.com/AutoDevJapan/cc-pc-tools-rs/unattended-runner" {clear(raw);_=file.Close();return captureFailureBinary}
+    settings:=map[string]string{};for _,v:=range build.Settings {if _,exists:=settings[v.Key];exists {clear(raw);_=file.Close();return captureFailureBinary};settings[v.Key]=v.Value}
+    if settings["vcs.revision"]!=runnerSource||settings["vcs.modified"]!="false"||settings["GOOS"]!="windows"||settings["GOARCH"]!="amd64"||settings["-trimpath"]!="true" {clear(raw);_=file.Close();return captureFailureBinary}
     outputSHA:=hashBytes(raw);outputBytes:=int64(len(raw));clear(raw)
-    second,err:=collectBefore(ctx,e);if err!=nil||!reflect.DeepEqual(first,second){_=file.Close();return errCapture}
-    if _,err=file.Seek(0,io.SeekStart);err!=nil {_=file.Close();return errCapture}
-    again,err:=io.ReadAll(io.LimitReader(file,32<<20+1));if err!=nil||int64(len(again))!=outputBytes||hashBytes(again)!=outputSHA {clear(again);_=file.Close();return errCapture};clear(again)
-    current,pathErr:=os.Lstat(tempOutput);if pathErr!=nil||!current.Mode().IsRegular()||!os.SameFile(info,current) {_=file.Close();return errCapture}
-    if _,err=file.Seek(0,io.SeekStart);err!=nil {_=file.Close();return errCapture}
-    export,err:=io.ReadAll(io.LimitReader(file,32<<20+1));if err!=nil||int64(len(export))!=outputBytes||hashBytes(export)!=outputSHA {clear(export);_=file.Close();return errCapture}
-    if err=writeExclusive(filepath.Join(dir,"unattended-runner.exe"),export);err!=nil {clear(export);_=file.Close();return errCapture}
-    copied,copyErr:=os.ReadFile(filepath.Join(dir,"unattended-runner.exe"));if copyErr!=nil||int64(len(copied))!=outputBytes||hashBytes(copied)!=outputSHA {clear(copied);clear(export);_=file.Close();return errCapture};clear(copied);clear(export)
-    if err=file.Close();err!=nil{return errCapture}
-    afterJob,err:=resolveJobID(ctx,e,token,client);if err!=nil||afterJob!=jobID{return errCapture}
-    afterInventory,err:=captureInventory(e.runnerRoot);if err!=nil||!reflect.DeepEqual(first.Inputs,afterInventory){return errCapture}
-    proof,err:=json.Marshal(sourceProof{Domain:"task-runner-gha-source-proof-v1",Before:first,After:second,CompilerExit:0});if err!=nil||len(proof)>8<<20{return errCapture}
-    proofSHA:=hashBytes(proof);if err=writeExclusive(filepath.Join(dir,"source-proof.json"),proof);err!=nil{return errCapture}
-    checkProof,err:=os.ReadFile(filepath.Join(dir,"source-proof.json"));if err!=nil||!bytes.Equal(checkProof,proof){return errCapture}
+    second,err:=collectBefore(ctx,e);if err!=nil||!reflect.DeepEqual(first,second){_=file.Close();return captureFailureAfter}
+    if _,err=file.Seek(0,io.SeekStart);err!=nil {_=file.Close();return captureFailureExport}
+    again,err:=io.ReadAll(io.LimitReader(file,32<<20+1));if err!=nil||int64(len(again))!=outputBytes||hashBytes(again)!=outputSHA {clear(again);_=file.Close();return captureFailureExport};clear(again)
+    current,pathErr:=os.Lstat(tempOutput);if pathErr!=nil||!current.Mode().IsRegular()||!os.SameFile(info,current) {_=file.Close();return captureFailureExport}
+    if _,err=file.Seek(0,io.SeekStart);err!=nil {_=file.Close();return captureFailureExport}
+    export,err:=io.ReadAll(io.LimitReader(file,32<<20+1));if err!=nil||int64(len(export))!=outputBytes||hashBytes(export)!=outputSHA {clear(export);_=file.Close();return captureFailureExport}
+    if err=writeExclusive(filepath.Join(dir,"unattended-runner.exe"),export);err!=nil {clear(export);_=file.Close();return captureFailureExport}
+    copied,copyErr:=os.ReadFile(filepath.Join(dir,"unattended-runner.exe"));if copyErr!=nil||int64(len(copied))!=outputBytes||hashBytes(copied)!=outputSHA {clear(copied);clear(export);_=file.Close();return captureFailureExport};clear(copied);clear(export)
+    if err=file.Close();err!=nil{return captureFailureExport}
+    afterJob,err:=resolveJobID(ctx,e,token,client);if err!=nil||afterJob!=jobID{return captureFailureJobAfter}
+    afterInventory,err:=captureInventory(e.runnerRoot);if err!=nil||!reflect.DeepEqual(first.Inputs,afterInventory){return captureFailureAfter}
+    proof,err:=json.Marshal(sourceProof{Domain:"task-runner-gha-source-proof-v1",Before:first,After:second,CompilerExit:0});if err!=nil||len(proof)>8<<20{return captureFailureEvidence}
+    proofSHA:=hashBytes(proof);if err=writeExclusive(filepath.Join(dir,"source-proof.json"),proof);err!=nil{return captureFailureEvidence}
+    checkProof,err:=os.ReadFile(filepath.Join(dir,"source-proof.json"));if err!=nil||!bytes.Equal(checkProof,proof){return captureFailureEvidence}
     manifest:=finalManifest{Domain:"task-runner-gha-capture-v1",RepositoryID:1406818713,Source:runnerSource,SourceTree:runnerTree,ModuleTree:runnerModuleTree,ProducerRevision:e.workflowSource,RunID:e.runID,RunAttempt:e.attempt,JobID:jobID,CheckRunID:e.checkRunID,SourceManifestSHA:proofSHA,RunnerToolchainSHA:first.RunnerToolchainObservationSHA,CompileCommandSHA:first.CompileCommandSHA,RunnerImageSHA:first.RunnerImageSHA,OutputName:"unattended-runner.exe",OutputBytes:outputBytes,OutputSHA:outputSHA}
-    capture,err:=json.Marshal(manifest);if err!=nil||len(capture)>64<<10{return errCapture}
-    if ctx.Err()!=nil{return errCapture}
-    if err=writeExclusive(filepath.Join(dir,"capture.json"),capture);err!=nil{return errCapture}
-    checkCapture,err:=os.ReadFile(filepath.Join(dir,"capture.json"));if err!=nil||!bytes.Equal(checkCapture,capture){return errCapture}
+    capture,err:=json.Marshal(manifest);if err!=nil||len(capture)>64<<10{return captureFailureEvidence}
+    if ctx.Err()!=nil{return captureFailureEvidence}
+    if err=writeExclusive(filepath.Join(dir,"capture.json"),capture);err!=nil{return captureFailureEvidence}
+    checkCapture,err:=os.ReadFile(filepath.Join(dir,"capture.json"));if err!=nil||!bytes.Equal(checkCapture,capture){return captureFailureEvidence}
     artifactName:=fmt.Sprintf("task-runner-software-%d-%d-%d",e.runID,e.attempt,jobID)
     projection:=fmt.Sprintf("artifact-directory=%s\nartifact-name=%s\njob-id=%d\nrunner-sha256=%s\ncapture-sha256=%s\nsource-manifest-sha256=%s\n",dir,artifactName,jobID,outputSHA,hashBytes(capture),proofSHA)
-    if ctx.Err()!=nil{return errCapture}
-    outputPath:=os.Getenv("GITHUB_OUTPUT");if outputPath==""||!filepath.IsAbs(outputPath)||strings.ContainsAny(dir,"\r\n") {return errCapture}
-    outputFile,openErr:=os.OpenFile(outputPath,os.O_WRONLY|os.O_APPEND,0);if openErr!=nil{return errCapture}
-    n,writeErr:=io.WriteString(outputFile,projection);closeErr:=outputFile.Close();if writeErr!=nil||closeErr!=nil||n!=len(projection){return errCapture}
+    if ctx.Err()!=nil{return captureFailureOutput}
+    outputPath:=os.Getenv("GITHUB_OUTPUT");if outputPath==""||!filepath.IsAbs(outputPath)||strings.ContainsAny(dir,"\r\n") {return captureFailureOutput}
+    outputFile,openErr:=os.OpenFile(outputPath,os.O_WRONLY|os.O_APPEND,0);if openErr!=nil{return captureFailureOutput}
+    n,writeErr:=io.WriteString(outputFile,projection);closeErr:=outputFile.Close();if writeErr!=nil||closeErr!=nil||n!=len(projection){return captureFailureOutput}
     message:="task runner capture completed\n"
-    n,err=io.WriteString(out,message);if err!=nil||n!=len(message)||ctx.Err()!=nil{return errCapture};return nil
+    n,err=io.WriteString(out,message);if err!=nil||n!=len(message)||ctx.Err()!=nil{return captureFailureOutput};return nil
 }
 
 func bytesTrimSpace(v []byte) []byte {return []byte(strings.TrimSpace(string(v)))}
 
 func run(args []string,out io.Writer) int {
     if len(args)!=0 {return 2}
-    env,err:=parseCaptureEnvironment(os.Getenv);if err!=nil{return 1}
+	env, err := parseCaptureEnvironment(os.Getenv)
+	if err != nil {
+		return reportCaptureFailure(out, captureFailureEnvironment)
+	}
     parent,stop:=signal.NotifyContext(context.Background(),os.Interrupt);defer stop()
     ctx,cancel:=context.WithTimeout(parent,10*time.Minute);defer cancel()
-    if err=before(ctx,env,out);err!=nil{return 1}
+	if err = before(ctx, env, out); err != nil {
+		return reportCaptureFailure(out, err)
+	}
     return 0
 }
 func main(){os.Exit(run(os.Args[1:],os.Stdout))}
@@ -467,33 +527,42 @@ func validRunnerPE(raw []byte) bool {
     return bytes.Equal(raw[off:off+4],[]byte{'P','E',0,0})&&binary.LittleEndian.Uint16(raw[off+4:off+6])==0x8664
 }
 
+func checkCaptureSourceAncestry(ctx context.Context, dir, source, producer string) error {
+	if _, err := runFixed(ctx, dir, "git", "merge-base", "--is-ancestor", source, producer); err != nil {
+		return captureFailureAncestry
+	}
+	return nil
+}
+
 // Each phase is independently recaptured from the fixed checkout. Observed
 // runner/toolchain values are evidence, not complete local execution authority.
 func collectBefore(ctx context.Context,e captureEnv) (captureBefore,error) {
     var zero captureBefore
-    producer,err:=runFixed(ctx,e.workspace,"git","rev-parse","HEAD");if err!=nil||strings.TrimSpace(string(producer))!=e.workflowSource{return zero,errCapture}
-    head,err:=runFixed(ctx,e.runnerRoot,"git","rev-parse","HEAD");if err!=nil||strings.TrimSpace(string(head))!=runnerSource{return zero,errCapture}
-    treeID,err:=runFixed(ctx,e.runnerRoot,"git","rev-parse","HEAD^{tree}");if err!=nil||strings.TrimSpace(string(treeID))!=runnerTree{return zero,errCapture}
-    if _,err=runFixed(ctx,e.workspace,"git","merge-base","--is-ancestor",runnerSource,e.workflowSource);err!=nil{return zero,errCapture}
-    status,err:=runFixed(ctx,e.runnerRoot,"git","status","--porcelain=v1","--untracked-files=all","--","unattended-runner");if err!=nil||len(bytesTrimSpace(status))!=0{return zero,errCapture}
-    producerStatus,err:=runFixed(ctx,e.workspace,"git","status","--porcelain=v1","--untracked-files=all","--","tools/task-runner-capture",".github/workflows/task-runner-capture.yml");if err!=nil||len(bytesTrimSpace(producerStatus))!=0{return zero,errCapture}
-    moduleTree,err:=runFixed(ctx,e.runnerRoot,"git","rev-parse","HEAD:unattended-runner");if err!=nil||strings.TrimSpace(string(moduleTree))!=runnerModuleTree{return zero,errCapture}
+    producer,err:=runFixed(ctx,e.workspace,"git","rev-parse","HEAD");if err!=nil||strings.TrimSpace(string(producer))!=e.workflowSource{return zero,captureFailureCheckout}
+    head,err:=runFixed(ctx,e.runnerRoot,"git","rev-parse","HEAD");if err!=nil||strings.TrimSpace(string(head))!=runnerSource{return zero,captureFailureCheckout}
+    treeID,err:=runFixed(ctx,e.runnerRoot,"git","rev-parse","HEAD^{tree}");if err!=nil||strings.TrimSpace(string(treeID))!=runnerTree{return zero,captureFailureCheckout}
+    if err = checkCaptureSourceAncestry(ctx, e.workspace, runnerSource, e.workflowSource); err != nil {
+        return zero, err
+    }
+    status,err:=runFixed(ctx,e.runnerRoot,"git","status","--porcelain=v1","--untracked-files=all","--","unattended-runner");if err!=nil||len(bytesTrimSpace(status))!=0{return zero,captureFailureCheckout}
+    producerStatus,err:=runFixed(ctx,e.workspace,"git","status","--porcelain=v1","--untracked-files=all","--","tools/task-runner-capture",".github/workflows/task-runner-capture.yml");if err!=nil||len(bytesTrimSpace(producerStatus))!=0{return zero,captureFailureCheckout}
+    moduleTree,err:=runFixed(ctx,e.runnerRoot,"git","rev-parse","HEAD:unattended-runner");if err!=nil||strings.TrimSpace(string(moduleTree))!=runnerModuleTree{return zero,captureFailureInputs}
     inventory,err:=captureInventory(e.runnerRoot);if err!=nil{return zero,err}
-    tree,err:=runFixed(ctx,e.runnerRoot,"git","ls-tree","-r","-z",runnerSource,"--","unattended-runner");if err!=nil{return zero,errCapture}
-    archive,err:=runFixed(ctx,e.runnerRoot,"git","archive","--format=tar",runnerSource,"--","unattended-runner");if err!=nil{return zero,errCapture}
-    if verifySourceTree(inventory,tree,archive,runnerSource)!=nil{return zero,errCapture}
+    tree,err:=runFixed(ctx,e.runnerRoot,"git","ls-tree","-r","-z",runnerSource,"--","unattended-runner");if err!=nil{return zero,captureFailureInputs}
+    archive,err:=runFixed(ctx,e.runnerRoot,"git","archive","--format=tar",runnerSource,"--","unattended-runner");if err!=nil{return zero,captureFailureInputs}
+    if verifySourceTree(inventory,tree,archive,runnerSource)!=nil{return zero,captureFailureInputs}
     // Preliminary package enumeration may populate the hosted Go cache; its
     // JSON projection, rather than its volatile build paths, is compared.
-    graph,err:=captureBuildGraph(ctx,e.runnerRoot);if err!=nil{return zero,errCapture}
-    graphCanonical,err:=canonicalGraph(graph,e.runnerRoot);if err!=nil{return zero,errCapture}
-    if err=checkGraphInputs(graphCanonical,inventory);err!=nil{return zero,errCapture}
-    version,err:=runFixed(ctx,e.runnerRoot,"go","version");if err!=nil{return zero,errCapture}
-    goEnv,err:=runFixed(ctx,e.runnerRoot,"go","env","-json","GOOS","GOARCH","GOVERSION","GOROOT","GOTOOLCHAIN","GOWORK","GOFLAGS","CGO_ENABLED","GOMODCACHE","GOCACHE","GOPROXY","GOSUMDB");if err!=nil{return zero,errCapture}
-    var env map[string]string;if json.Unmarshal(goEnv,&env)!=nil||env["GOOS"]!="windows"||env["GOARCH"]!="amd64"||env["GOTOOLCHAIN"]!="local"||env["GOWORK"]!="off"||env["GOFLAGS"]!=""||env["CGO_ENABLED"]!="0" {return zero,errCapture}
+    graph,err:=captureBuildGraph(ctx,e.runnerRoot);if err!=nil{return zero,captureFailureGraph}
+    graphCanonical,err:=canonicalGraph(graph,e.runnerRoot);if err!=nil{return zero,captureFailureGraph}
+    if err=checkGraphInputs(graphCanonical,inventory);err!=nil{return zero,captureFailureGraph}
+    version,err:=runFixed(ctx,e.runnerRoot,"go","version");if err!=nil{return zero,captureFailureToolchain}
+    goEnv,err:=runFixed(ctx,e.runnerRoot,"go","env","-json","GOOS","GOARCH","GOVERSION","GOROOT","GOTOOLCHAIN","GOWORK","GOFLAGS","CGO_ENABLED","GOMODCACHE","GOCACHE","GOPROXY","GOSUMDB");if err!=nil{return zero,captureFailureToolchain}
+    var env map[string]string;if json.Unmarshal(goEnv,&env)!=nil||env["GOOS"]!="windows"||env["GOARCH"]!="amd64"||env["GOTOOLCHAIN"]!="local"||env["GOWORK"]!="off"||env["GOFLAGS"]!=""||env["CGO_ENABLED"]!="0" {return zero,captureFailureToolchain}
     env["GOROOT"]="<runner-goroot>";env["GOMODCACHE"]="<runner-module-cache>";env["GOCACHE"]="<runner-build-cache>"
     command:=captureCommand{Directory:"unattended-runner",Executable:"go",Arguments:[]string{"build","-mod=readonly","-pgo=off","-trimpath","-o","<fixed-attempt-directory>/runner-build.exe","."}};commandRaw,_:=json.Marshal(command)
-    image:=runnerObservation{OS:os.Getenv("ImageOS"),Version:os.Getenv("ImageVersion"),RunnerOS:os.Getenv("RUNNER_OS"),RunnerArch:os.Getenv("RUNNER_ARCH")};if image.OS==""||image.Version=="" {return zero,errCapture};imageRaw,err:=json.Marshal(image);if err!=nil{return zero,errCapture}
-    observation,err:=json.Marshal(struct{Version string `json:"version"`;Env map[string]string `json:"env"`}{strings.TrimSpace(string(version)),env});if err!=nil{return zero,errCapture}
+    image:=runnerObservation{OS:os.Getenv("ImageOS"),Version:os.Getenv("ImageVersion"),RunnerOS:os.Getenv("RUNNER_OS"),RunnerArch:os.Getenv("RUNNER_ARCH")};if image.OS==""||image.Version=="" {return zero,captureFailureToolchain};imageRaw,err:=json.Marshal(image);if err!=nil{return zero,captureFailureToolchain}
+    observation,err:=json.Marshal(struct{Version string `json:"version"`;Env map[string]string `json:"env"`}{strings.TrimSpace(string(version)),env});if err!=nil{return zero,captureFailureToolchain}
     return captureBefore{Domain:"task-runner-gha-source-before-v1",RepositoryID:1406818713,Source:runnerSource,SourceTree:runnerTree,ModuleTree:runnerModuleTree,ProducerRevision:e.workflowSource,RunID:e.runID,RunAttempt:e.attempt,CheckRunID:e.checkRunID,Event:e.event,InventorySHA:inventoryDigest(inventory),BuildGraphSHA:hashBytes(graphCanonical),BuildGraph:graphCanonical,SourceTreeBefore:strings.TrimSpace(string(treeID)),GitTreeSHA:hashBytes(tree),GitArchiveSHA:hashBytes(archive),RunnerToolchainObservationSHA:hashBytes(observation),RunnerToolchainObservation:observation,RunnerImageSHA:hashBytes(imageRaw),RunnerImage:image,CompileCommandSHA:hashBytes(commandRaw),CompileCommand:command,Inputs:inventory},nil
 }
 

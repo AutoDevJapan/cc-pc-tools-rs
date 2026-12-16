@@ -17,7 +17,7 @@ jobs:
       contents: read
     defaults:
       run:
-        working-directory: tools/task-runner-capture
+        working-directory: producer/tools/task-runner-capture
     steps:
       - name: Admit the current hosted source before checkout
         env:
@@ -35,13 +35,47 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($current.Trim() -cne $env:CI_SOURCE_SHA) { throw 'Source revision is no longer current' }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        env:
+          GIT_CONFIG_COUNT: '2'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+          GIT_CONFIG_KEY_1: core.eol
+          GIT_CONFIG_VALUE_1: lf
         with:
           ref: ${{ github.event.pull_request.head.sha }}
+          path: producer
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out the fixed reviewed runner source for validation
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        env:
+          GIT_CONFIG_COUNT: '2'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+          GIT_CONFIG_KEY_1: core.eol
+          GIT_CONFIG_VALUE_1: lf
+        with:
+          ref: ce05531d712ed2c464760f78d93985db58a36d17
+          path: runner-source
+          fetch-depth: 1
           persist-credentials: false
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
         with:
-          go-version-file: tools/task-runner-capture/go.mod
+          go-version-file: producer/tools/task-runner-capture/go.mod
           cache: false
+      - name: Verify the reviewed runner source without capture
+        shell: pwsh
+        env:
+          TASK_RUNNER_SOURCE_PREFLIGHT: ${{ github.workspace }}
+        run: |
+          $lines = @(& go test -mod=readonly -count=1 -v -timeout 110s -run '^TestReviewedRunnerSourceCheckouts$' . 2>&1)
+          $code = $LASTEXITCODE
+          $lines | ForEach-Object { Write-Output $_ }
+          if ($code -ne 0) { exit $code }
+          if (@($lines -match 'TASK_RUNNER_SOURCE_PREFLIGHT=185\s*$').Count -ne 1 -or
+              @($lines -match '^--- PASS: TestReviewedRunnerSourceCheckouts \(').Count -ne 1) {
+            throw 'The fixed runner source checks did not execute successfully.'
+          }
       - run: go test -mod=readonly -race -timeout 120s -v ./...
       - run: go vet -mod=readonly ./...
       - run: go build -mod=readonly -trimpath .
@@ -99,7 +133,7 @@ jobs:
           GIT_CONFIG_KEY_1: core.eol
           GIT_CONFIG_VALUE_1: lf
         with:
-          ref: ea56c94fc2820dc349316d15bea38b7f1ae85595
+          ref: ce05531d712ed2c464760f78d93985db58a36d17
           path: runner-source
           fetch-depth: 0
           persist-credentials: false
@@ -200,8 +234,8 @@ jobs:
           $result = [ordered]@{
             domain = 'task-runner-gha-publication-v1'
             repository_id = [long]$env:GITHUB_REPOSITORY_ID
-            source = 'ea56c94fc2820dc349316d15bea38b7f1ae85595'
-            source_tree = 'f9c9fce316d22f86517b7d766b7056ea0516fa29'
+            source = 'ce05531d712ed2c464760f78d93985db58a36d17'
+            source_tree = '34a2c6550c2f9a0ee0b6ee42182d6bbd507a6f4e'
             producer_revision = $env:GITHUB_SHA
             run_id = [long]$env:GITHUB_RUN_ID
             run_attempt = [int]$env:GITHUB_RUN_ATTEMPT

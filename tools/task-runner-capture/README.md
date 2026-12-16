@@ -5,8 +5,8 @@ Windows installation. It accepts no source path, revision, payload hash,
 destination or authorization argument.
 
 The application source is fixed at commit
-`ea56c94fc2820dc349316d15bea38b7f1ae85595`,
-repository tree `f9c9fce316d22f86517b7d766b7056ea0516fa29` and
+`ce05531d712ed2c464760f78d93985db58a36d17`,
+repository tree `34a2c6550c2f9a0ee0b6ee42182d6bbd507a6f4e` and
 module tree `d0d012463d11faec2b57efffc80e8c13366dd3fd`.
 All 185 tracked files in `unattended-runner/` are compared with their
 Git blobs and archive content before and after the build. The selected Go
@@ -15,7 +15,10 @@ standard library are accepted. Source inventory and compiler/toolchain
 observations are distinct evidence.
 
 The dedicated workflow validates this helper on Windows for pull requests
-that change its source. A single manual dispatch on the default branch
+that change its source. The validation job checks the fixed runner commit
+against current main and the PR producer, then verifies the full input tree
+and selected package graph without making a capture.
+A single manual dispatch on the default branch
 captures the application once. Pull requests do not publish a distribution.
 The workflow uses the hosted Go toolchain and never invokes the PC's Go, Git,
 installed runner or updater.

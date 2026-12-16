@@ -6,13 +6,16 @@ import (
     "context"
     "encoding/binary"
     "encoding/json"
+    "errors"
     "io"
     "net/http"
     "os"
+    "os/exec"
     "path/filepath"
     "strconv"
     "strings"
     "testing"
+    "time"
 )
 
 func captureValues(t *testing.T) map[string]string {
@@ -517,4 +520,100 @@ func TestResolveJobIDChecksEveryRowIDBeforeSelection(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCaptureReportsFixedEnvironmentFailure(t *testing.T) {
+	t.Setenv("GITHUB_REPOSITORY", "private-fixture-repository")
+	var out bytes.Buffer
+	if code := run(nil, &out); code != 1 {
+		t.Fatalf("invalid capture environment exited %d, want 1", code)
+	}
+	if got, want := out.String(), "task_runner_capture_failed=environment\n"; got != want {
+		t.Fatalf("diagnostic %q, want %q", got, want)
+	}
+}
+
+func TestCaptureReportsAncestryRejectionEvenWhenTreesMatch(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", "NUL")
+	t.Setenv("GIT_NO_REPLACE_OBJECTS", "1")
+	git := func(args ...string) string {
+		t.Helper()
+		config := []string{"-c", "user.name=Capture Fixture", "-c", "user.email=capture@example.invalid", "-c", "commit.gpgsign=false"}
+		cmd := exec.Command("git", append(config, args...)...)
+		cmd.Dir = dir
+		raw, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("fixture Git failed: %v", err)
+		}
+		return strings.TrimSpace(string(raw))
+	}
+	git("init", "--bare", "--quiet", "--object-format=sha1", ".")
+	tree := git("mktree")
+	source := git("commit-tree", tree, "-m", "fixed runner source")
+	descendant := git("commit-tree", tree, "-p", source, "-m", "producer with source in history")
+	unrelated := git("commit-tree", tree, "-m", "producer without source in history")
+
+	if err := checkCaptureSourceAncestry(t.Context(), dir, source, descendant); err != nil {
+		t.Fatalf("producer descending from the fixed source was rejected: %v", err)
+	}
+	err := checkCaptureSourceAncestry(t.Context(), dir, source, unrelated)
+	if err == nil {
+		t.Fatal("equal trees let an unrelated producer pass")
+	}
+	var out bytes.Buffer
+	if code := reportCaptureFailure(&out, err); code != 1 || out.String() != "task_runner_capture_failed=source_ancestry\n" {
+		t.Fatalf("ancestry failure exited %d with diagnostic %q", code, out.String())
+	}
+}
+
+func TestCaptureFailureReportOmitsUnderlyingDiagnostics(t *testing.T) {
+	for name, err := range map[string]error{
+		"ordinary error": errors.New("private fixture command, path, payload and credential"),
+		"unknown code":   captureFailureCode(255),
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out bytes.Buffer
+			if code := reportCaptureFailure(&out, err); code != 1 || out.String() != "task_runner_capture_failed=unknown\n" {
+				t.Fatalf("unclassified failure exited %d with diagnostic %q", code, out.String())
+			}
+		})
+	}
+}
+
+// The PR validation job uses these read-only checkouts to run the same
+// source checks as capture, without starting the build or requesting a token.
+func TestReviewedRunnerSourceCheckouts(t *testing.T) {
+	root := os.Getenv("TASK_RUNNER_SOURCE_PREFLIGHT")
+	if root == "" {
+		t.Skip("requires the explicit runner source preflight checkouts")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	producer := filepath.Join(root, "producer")
+	pinned := filepath.Join(root, "runner-source")
+	revision, err := runFixed(ctx, producer, "git", "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal("producer checkout is unavailable")
+	}
+	maintained, err := runFixed(ctx, producer, "git", "rev-parse", "refs/remotes/origin/main")
+	if err != nil {
+		t.Fatal("current main is unavailable in the validation checkout")
+	}
+	if err = checkCaptureSourceAncestry(ctx, producer, runnerSource, strings.TrimSpace(string(maintained))); err != nil {
+		t.Fatal("fixed runner source is outside current main history")
+	}
+	observation, err := collectBefore(ctx, captureEnv{
+		workspace: producer, runnerRoot: pinned,
+		workflowSource: strings.TrimSpace(string(revision)), event: "pull_request",
+	})
+	if err != nil {
+		t.Fatalf("read-only source checks: %v", err)
+	}
+	if observation.Source != runnerSource || observation.SourceTree != runnerTree ||
+		observation.ModuleTree != runnerModuleTree || len(observation.Inputs) != 185 {
+		t.Fatal("the preflight did not validate the fixed 185-file inventory")
+	}
+	t.Log("TASK_RUNNER_SOURCE_PREFLIGHT=185")
 }

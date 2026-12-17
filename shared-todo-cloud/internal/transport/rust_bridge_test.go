@@ -176,16 +176,26 @@ func runRustCLIOutcome(t *testing.T, cli, home string, args ...string) (int, []b
 	var out, errOut bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errOut
+	cmd.WaitDelay = 2 * time.Second
+	started := time.Now()
 	err := cmd.Run()
-	if err == nil {
-		return 0, out.Bytes(), errOut.Bytes()
+	elapsed := time.Since(started)
+	code := -1
+	if cmd.ProcessState != nil {
+		code = cmd.ProcessState.ExitCode()
 	}
-	if exit, ok := err.(*exec.ExitError); ok {
-		return exit.ExitCode(), out.Bytes(), errOut.Bytes()
+	timedOut := ctx.Err() != nil
+	summary := historyDiagnostic(args, code, errOut.Bytes(), elapsed, timedOut)
+	if timedOut {
+		t.Fatal(summary)
 	}
-	t.Fatal("fixture CLI failed to start")
-	return 0, nil, nil
+	if _, exited := err.(*exec.ExitError); err != nil && !exited {
+		t.Fatalf("%s (command did not complete normally)", summary)
+	}
+	t.Log(summary)
+	return code, out.Bytes(), errOut.Bytes()
 }
+
 func TestRustCLIConfirmedAddCacheFailureDoesNotReportFailedAdd(t *testing.T) {
 	cli, bridge := os.Getenv("TODO_REMOTE_TEST_CLI"), os.Getenv("TODO_REMOTE_TEST_BRIDGE")
 	if cli == "" || bridge == "" {
@@ -523,68 +533,68 @@ func testRustCLIEditAtCapacity(t *testing.T, cloudSpelling bool) {
 	}
 }
 
+// A reader keeps its own temporary cache when switching binary pairs.
+type historyPair struct{ cli, bridge string }
+
+type historyReader struct {
+	home string
+	pair historyPair
+}
+
+func historyMust(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newHistoryReader(t *testing.T, c *Client, id string, pair historyPair) *historyReader {
+	t.Helper()
+	cache := cachePath(t)
+	pc := &historyReader{home: filepath.Dir(cache)}
+	historyMust(t, SaveConfig(filepath.Join(pc.home, "fixture.dpapi"), Config{
+		BaseURL: c.base, SyncToken: c.token, ClientID: id, CachePath: cache,
+	}))
+	pc.use(t, pair)
+	return pc
+}
+
+func (pc *historyReader) use(t *testing.T, pair historyPair) {
+	t.Helper()
+	historyMust(t, atomicWrite(filepath.Join(pc.home, "todo.remote.json"), wire(map[string]string{
+		"bridge": pair.bridge, "credentials": filepath.Join(pc.home, "fixture.dpapi"),
+	})))
+	pc.pair = pair
+}
+
+func (pc *historyReader) ok(t *testing.T, args ...string) []byte {
+	t.Helper()
+	code, out, _ := runRustCLIOutcome(t, pc.pair.cli, pc.home, args...)
+	if code != 0 {
+		t.Fatalf("%s: unexpected exit %d", args[0], code)
+	}
+	return out
+}
+
 func TestRustCLIReadsAndRestoresHistoryFromAnotherCache(t *testing.T) {
 	cli, bridge := os.Getenv("TODO_REMOTE_TEST_CLI"), os.Getenv("TODO_REMOTE_TEST_BRIDGE")
 	if cli == "" || bridge == "" {
 		t.Skip("fresh CLI and bridge fixture binaries not supplied")
 	}
-	ledger, err := store.Open(filepath.Join(t.TempDir(), "fixture.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ledger.Close() })
 	const originalNumber = "0.100000000000000000000000000000000001"
-	_, err = ledger.Update(store.UpdateRequest{RequestID: "history-computer-seed", Upserts: []json.RawMessage{
+	ledger, client := newAssetServer(t, store.UpdateRequest{RequestID: "history-computer-seed", Upserts: []json.RawMessage{
 		json.RawMessage("{\"id\":1,\"note\":\"current\",\"wait_on\":[2],\"note_history\":[{\"note\":\"from the first PC\",\"number\":" + originalNumber + "}]}"),
 		json.RawMessage("{\"id\":2,\"note\":\"prerequisite\"}"),
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	api, err := httpapi.New(ledger, httpapi.Config{AdminToken: strings.Repeat("a", 40), SyncToken: strings.Repeat("s", 40)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := httptest.NewServer(api)
-	t.Cleanup(server.Close)
-
-	newCache := func(id string) string {
-		home := t.TempDir()
-		config := filepath.Join(home, "fixture.dpapi")
-		mustWrite := func(path string, data []byte) {
-			t.Helper()
-			if err := os.WriteFile(path, data, 0600); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := SaveConfig(config, Config{
-			BaseURL: server.URL, SyncToken: strings.Repeat("s", 40), ClientID: id,
-			CachePath: filepath.Join(home, "todo.json"),
-		}); err != nil {
-			t.Fatal(err)
-		}
-		mustWrite(filepath.Join(home, "todo.remote.json"), wire(map[string]string{"bridge": bridge, "credentials": config}))
-		return home
-	}
-	run := func(home string, args ...string) []byte {
-		t.Helper()
-		started := time.Now()
-		code, out, stderr := runRustCLIOutcome(t, cli, home, args...)
-		t.Logf("%s: %s", args[0], time.Since(started).Round(time.Millisecond))
-		if code != 0 {
-			t.Fatalf("fixture %v failed (exit %d): %s", args, code, stderr)
-		}
-		return out
-	}
-
-	writer := newCache("source-pc")
-	run(writer, "archive-history", "1", "--apply")
+	}}, nil)
+	pair := historyPair{cli, bridge}
+	writer := newHistoryReader(t, client, "source-pc", pair)
+	writer.ok(t, "archive-history", "1", "--apply")
 	before, err := ledger.Snapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader := newCache("history-reader")
-	reading := run(reader, "history", "1")
+	reader := newHistoryReader(t, client, "history-reader", pair)
+	reading := reader.ok(t, "history", "1")
 	if !bytes.Contains(reading, []byte("from the first PC")) {
 		t.Fatal("history entry is missing from a new cache")
 	}
@@ -593,8 +603,8 @@ func TestRustCLIReadsAndRestoresHistoryFromAnotherCache(t *testing.T) {
 		!bytes.Equal(unmodified.Document, before.Document) {
 		t.Fatal("reading an archive changed the Cloud ledger")
 	}
-	restore := newCache("history-restorer")
-	result := run(restore, "restore-history", "1", "--apply")
+	restore := newHistoryReader(t, client, "history-restorer", pair)
+	result := restore.ok(t, "restore-history", "1", "--apply")
 	if !bytes.Contains(result, []byte("\"saved\":true")) {
 		t.Fatal("restore did not report a confirmed save")
 	}
@@ -608,7 +618,7 @@ func TestRustCLIReadsAndRestoresHistoryFromAnotherCache(t *testing.T) {
 
 	// Start a second archival cycle. Another new PC will have no copy of
 	// that accepted segment when it makes the next capacity-bound edit.
-	run(writer, "archive-history", "1", "--apply")
+	writer.ok(t, "archive-history", "1", "--apply")
 	current, err := ledger.Snapshot()
 	if err != nil {
 		t.Fatal(err)
@@ -636,12 +646,12 @@ func TestRustCLIReadsAndRestoresHistoryFromAnotherCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nextPC := newCache("next-pc-edit")
-	newNoteFile := filepath.Join(nextPC, "note.txt")
+	nextPC := newHistoryReader(t, client, "next-pc-edit", pair)
+	newNoteFile := filepath.Join(nextPC.home, "note.txt")
 	if err := os.WriteFile(newNoteFile, []byte(strings.Repeat("y", 16<<10)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	run(nextPC, "edit", "1", "--note-file", newNoteFile)
+	nextPC.ok(t, "edit", "1", "--note-file", newNoteFile)
 	item, err := ledger.Item(1)
 	if err != nil {
 		t.Fatal(err)

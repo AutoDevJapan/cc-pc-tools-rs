@@ -21,14 +21,15 @@ import (
 	"autodevjapan/shared-todo-cloud/internal/store"
 )
 
-func assetFixture(t *testing.T, wrap func(*store.Store, http.Handler) http.Handler) (*store.Store, *Client, *Session, string) {
+// newAssetServer seeds the real store and serves it only on loopback.
+func newAssetServer(t *testing.T, seed store.UpdateRequest, wrap func(*store.Store, http.Handler) http.Handler) (*store.Store, *Client) {
 	t.Helper()
 	ledger, err := store.Open(filepath.Join(t.TempDir(), "ledger.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ledger.Close() })
-	_, err = ledger.Update(store.UpdateRequest{RequestID: "fixture-seed", Upserts: []json.RawMessage{json.RawMessage(`{"id":1,"lastJob":null,"lastjob":false,"spec":"specs/missing-legacy.md","unknown":9007199254740993}`)}})
+	_, err = ledger.Update(seed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,10 +47,20 @@ func assetFixture(t *testing.T, wrap func(*store.Store, http.Handler) http.Handl
 	if err != nil {
 		t.Fatal(err)
 	}
+	return ledger, c
+}
+
+func assetFixture(t *testing.T, wrap func(*store.Store, http.Handler) http.Handler) (*store.Store, *Client, *Session, string) {
+	t.Helper()
+	ledger, c := newAssetServer(t, store.UpdateRequest{
+		RequestID: "fixture-seed",
+		Upserts:   []json.RawMessage{json.RawMessage(`{"id":1,"lastJob":null,"lastjob":false,"spec":"specs/missing-legacy.md","unknown":9007199254740993}`)},
+	}, wrap)
 	path := cachePath(t)
 	s := begin(t, c, path)
 	return ledger, c, s, filepath.Dir(path)
 }
+
 func newAssetCandidate(t *testing.T, s *Session, home string) ([]byte, string, []byte, string, []byte) {
 	t.Helper()
 	specAlias := "specs/new #+漢字.md"

@@ -163,3 +163,30 @@ fresh Rust binaries, supply:
 
 The last two invoke their ignored `bridge_transaction_fixture` test against the
 same synthetic HTTP ledger and DPAPI config, never the installed tools/data.
+
+### Windows history rollback
+
+Use a dedicated PowerShell 7 session in `shared-todo-cloud` with isolated test
+copies. Set the absolute paths in `TODO_REMOTE_TEST_CLI` and
+`TODO_REMOTE_TEST_BRIDGE` for the candidate, and `TODO_REMOTE_TEST_PREVIOUS_CLI`
+and `TODO_REMOTE_TEST_PREVIOUS_BRIDGE` for the previous release. Use a previous
+release that needs local history files. Verify the four binaries against the
+intended releases first. The suite checks for distinct files and never downloads them.
+
+Normal runs skip this suite. A partial previous pair is a configuration error.
+The explicit run requires all four inputs. Check the exit code and the events
+from the same run. The checker requires a single run followed by a pass for
+each named case, plus success for the suite and package. It rejects skips,
+failures, unexpected names and duplicates.
+
+```powershell
+$events = go test -json -race -count=1 -timeout 300s -run '^TestHistoryRollback$' ./internal/transport -args -history-rollback
+if ($LASTEXITCODE -ne 0) { throw 'History rollback tests failed' }
+$events | go run ./internal/rollbackcheck
+if ($LASTEXITCODE -ne 0) { throw 'Incomplete or invalid rollback results' }
+```
+
+For [history recovery](../../README.md#テスト), run `todo restore-history <id>`
+without `--apply` for each item on each reader before switching back.
+`history` fetches only the segments on the requested page. Follow
+`next_offset` to the end and recheck after any intervening write.

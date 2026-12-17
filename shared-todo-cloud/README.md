@@ -67,6 +67,31 @@ go vet ./...
 架空データで、同時更新、期限切れ、結果不明時の再送、認証、CSRF、検索、移行中の破損検出、原本の未知項目の保持を確認します。
 PCへの有効化と本番データの転送は通常のテストでは行いません。
 
+### Windowsで旧ペアに戻す前の履歴回収
+
+候補のCLIとブリッジを使い、読み手の端末ごとに必要な各ToDoの内部IDを指定します。
+次は合成台帳のID 1の例です。
+
+```powershell
+todo.exe restore-history 1
+if ($LASTEXITCODE -ne 0) { throw '履歴の回収に失敗しました' }
+todo.exe history 1 --offset 0 --limit 100
+if ($LASTEXITCODE -ne 0) { throw '履歴の読み取りに失敗しました' }
+```
+
+`restore-history` は `--apply` を付けずに実行します。
+退避ファイルを手元に取得して検証し、共有台帳は変更しません。
+`restored_entries` は退避分の件数で、`history` の `total` には台帳内の履歴も含まれます。
+`history` は表示範囲のファイルだけを読みます。
+各ページで終了コードを確認し、`next_offset` が `null` になるまで次の `--offset` にその値を指定して、順序と重複を確認します。
+
+失敗したら切替を進めず、同じ端末とIDで原因を解消して再確認します。
+保存結果が未確定の[終了コード76](internal/transport/README.md#transaction-and-recovery)では、同じ作業領域で結果を照合するまで更新を繰り返しません。
+別端末の退避で総件数が同じまま参照が増えることがあります。
+切替直前にも各IDを再確認し、旧ペアに戻したら同じ作業領域で読み返します。
+台帳内に戻すと64 MiBを超える場合は参照と取得済みファイルを残します。
+[隔離したWindows環境での回帰テスト](internal/transport/README.md#windows-history-rollback)に、必要な4本と実行方法をまとめました。
+
 ## Windows容量テストの成果物
 
 Windowsジョブは、テストに使った `todo.exe` と `todo-cloud-bridge.exe`、確定済みの `windows-capacity-manifest.json` を照合します。

@@ -93,7 +93,7 @@ jobs:
         shell: pwsh
         run: |
           $results = Join-Path $env:RUNNER_TEMP 'shared-todo-capacity/capacity-test.jsonl'
-          go test -json -count=1 -race -timeout 120s ./... > $results
+          go test -json -count=1 -race -p 2 -timeout 120s ./... > $results
           $testExit = $LASTEXITCODE
           Get-Content -LiteralPath $results -Encoding UTF8
           exit $testExit

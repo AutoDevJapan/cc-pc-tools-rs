@@ -57,6 +57,71 @@ noteが未設定またはnullなら空文字のdigestを返し、文字列以外
 同一操作IDの再送は保存済みの結果を返します。
 部署と担当Agentの台帳はタスク原本と別に保存し、実行中、配属済、未照合、完了履歴を区別します。
 
+## Windowsで旧ペアに戻す前の履歴回収
+
+旧CLIと旧ブリッジに戻すと、手元にファイルがない退避済みの履歴は読めません。
+切替を担当する人は、旧ペアで読む端末ごとに、候補のCLIとブリッジを使って次の手順で回収します。
+通常の閲覧や編集ではこの手順は不要です。
+
+1. 対象プロジェクトで `todo.exe list demo --all` を実行し、完了済みも含めて読み手が使う項目の左端の内部IDを確認します。ここでは合成プロジェクト `demo` のID 1と2を例にします。一覧にはメモなども含まれるため、端末内で確認し、出力をログに残さないでください。
+2. 各IDで `restore-history` を **`--apply` なし** で実行します。参照されている退避ファイルを手元に取得して検証し、台帳には書き戻しません。`restored_entries` が1以上の項目には退避ファイルへの参照（`note_history_archives`）があります。同じIDでも端末が違えば個別に確認します。
+3. `history` で最後のページまで読みます。同じ文章や同じ退避ファイルを繰り返し参照する履歴も、その順序と件数を保ちます。同文を取り除かず、ページのつながりと、台帳内の履歴を含む `total` を確かめます。
+
+ID 1が103件なら、先頭の100件に続いて `--offset 100` で残り3件を読みます。
+
+<details>
+<summary>PowerShell 7で全ページを照合し、IDと件数だけを表示する例</summary>
+
+```powershell
+foreach ($id in 1, 2) {
+    $raw = todo.exe restore-history $id
+    if ($LASTEXITCODE -ne 0) { throw "ID $id の回収に失敗しました" }
+    $r = $raw | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+    if ($r.id -isnot [long] -or $r.id -ne $id -or $r.apply -isnot [bool] -or $r.apply -or
+        $r.saved -isnot [bool] -or $r.saved -or $r.restored_entries -isnot [long] -or $r.restored_entries -lt 0) {
+        throw "ID $id の回収結果を確認してください"
+    }
+
+    $offset = 0
+    $total = $null
+    while ($true) {
+        $raw = todo.exe history $id --offset $offset --limit 100
+        if ($LASTEXITCODE -ne 0) { throw "ID $id の読み取りに失敗しました" }
+        $p = $raw | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+        if ($null -eq $total) { $total = $p.total }
+        if ($p.id -isnot [long] -or $p.id -ne $id -or $p.offset -isnot [long] -or
+            $p.offset -ne $offset -or $p.total -isnot [long] -or $p.total -ne $total -or
+            $total -lt $r.restored_entries -or
+            $p.entries -isnot [array] -or !$p.ContainsKey('next_offset')) {
+            throw "ID $id のページが一致しません"
+        }
+        $offset += $p.entries.Count
+        if ($null -eq $p.next_offset) { break }
+        if ($p.entries.Count -eq 0 -or $p.next_offset -isnot [long] -or
+            $p.next_offset -ne $offset -or $offset -ge $total) {
+            throw "ID $id の次ページの位置が不正です"
+        }
+    }
+    if ($offset -ne $total) { throw "ID $id の総件数が一致しません" }
+    "ID $id  退避分 $($r.restored_entries) 件  合計 $total 件"
+}
+```
+
+</details>
+
+別端末で退避が進むと、総件数が同じでも必要なファイルが増えます。
+切替直前に書き込みが止まった状態で各IDを再確認し、切替後も同じ作業領域で `history` を最後まで読み返します。
+台帳内に戻すと64 MiBを超える場合は参照と取得済みファイルを残します。
+
+### 途中で失敗した場合
+
+原因を解消し、同じ端末とIDで確認が済むまで切替を進めません。
+
+- **旧ペアでファイルがない場合**　履歴読み取りの `os error 2` は、候補ペアでそのIDの回収をやり直します。番号206はパスの長さに関する別のエラーです。
+- **取得に失敗した場合**　`todo_remote_operation_failed` は接続先や通信状況を確認し、復旧後に候補ペアで再実行します。検証済みのファイルを残し、不足分を取得します。
+- **手元の内容が一致しない場合**　`archive bytes differ` は再実行だけでは直りません。対象IDの `note-history-v1/<ID>-<SHA-256>.json` について、ファイル名にあるSHA-256と実際に計算した値を照合します。破損ファイルを特定できた場合に限り、読み書きを止めて元の内容を別の場所へ上書きせずに退避し、候補ペアで再取得します。破損した元ファイルは削除せずに保管します。
+- **保存結果が未確定の場合**　台帳への復元を別途 `--apply` 付きで行い、[終了76](internal/transport/README.md#transaction-and-recovery)で `todo_remote_commit_unconfirmed` が返ったら、更新を再送しません。同じ作業領域で接続復旧後に `todo.exe list demo` などの通常読み取りを行い、終了0と履歴の内容を確認します。`capacity-status` だけでは保留中の結果は照合されません。
+
 ## テスト
 
 ```text
@@ -66,31 +131,7 @@ go vet ./...
 
 架空データで、同時更新、期限切れ、結果不明時の再送、認証、CSRF、検索、移行中の破損検出、原本の未知項目の保持を確認します。
 PCへの有効化と本番データの転送は通常のテストでは行いません。
-
-### Windowsで旧ペアに戻す前の履歴回収
-
-候補のCLIとブリッジを使い、読み手の端末ごとに必要な各ToDoの内部IDを指定します。
-次は合成台帳のID 1の例です。
-
-```powershell
-todo.exe restore-history 1
-if ($LASTEXITCODE -ne 0) { throw '履歴の回収に失敗しました' }
-todo.exe history 1 --offset 0 --limit 100
-if ($LASTEXITCODE -ne 0) { throw '履歴の読み取りに失敗しました' }
-```
-
-`restore-history` は `--apply` を付けずに実行します。
-退避ファイルを手元に取得して検証し、共有台帳は変更しません。
-`restored_entries` は退避分の件数で、`history` の `total` には台帳内の履歴も含まれます。
-`history` は表示範囲のファイルだけを読みます。
-各ページで終了コードを確認し、`next_offset` が `null` になるまで次の `--offset` にその値を指定して、順序と重複を確認します。
-
-失敗したら切替を進めず、同じ端末とIDで原因を解消して再確認します。
-保存結果が未確定の[終了コード76](internal/transport/README.md#transaction-and-recovery)では、同じ作業領域で結果を照合するまで更新を繰り返しません。
-別端末の退避で総件数が同じまま参照が増えることがあります。
-切替直前にも各IDを再確認し、旧ペアに戻したら同じ作業領域で読み返します。
-台帳内に戻すと64 MiBを超える場合は参照と取得済みファイルを残します。
-[隔離したWindows環境での回帰テスト](internal/transport/README.md#windows-history-rollback)に、必要な4本と実行方法をまとめました。
+[Windows履歴復旧テスト](internal/transport/README.md#windows-history-rollback)は開発者向けの専用試験です。
 
 ## Windows容量テストの成果物
 

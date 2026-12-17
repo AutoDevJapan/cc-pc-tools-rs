@@ -109,25 +109,8 @@ func (l *historyLab) reader(t *testing.T, id string) *historyReader {
 	return newHistoryReader(t, l.client, id, l.current)
 }
 
-func historyErrorMatches(stderr []byte, reason string) bool {
-	line := strings.TrimSpace(string(stderr))
-	if strings.ContainsAny(line, "\r\n") {
-		return false
-	}
-	switch reason {
-	case "os error 2":
-		// The Windows message is localized. Match the complete Rust OS error
-		// suffix from the history reader, never the prefix of e.g. error 206.
-		detail, ok := strings.CutPrefix(line, "todo_history: ")
-		message, found := strings.CutSuffix(detail, " (os error 2)")
-		return ok && found && message != "" && !strings.Contains(message, "(os error ")
-	case "todo_store_too_large":
-		return strings.HasPrefix(line, reason+": ")
-	case "todo_remote_cache_revision_mismatch":
-		return line == "todo_store_io: "+reason
-	default:
-		return line == "todo_history: "+reason
-	}
+func (pc *historyReader) cache() string {
+	return filepath.Join(pc.home, "todo.json")
 }
 
 func (pc *historyReader) refuse(t *testing.T, reason string, args ...string) {
@@ -277,9 +260,27 @@ func sameEntries(t *testing.T, got, want []json.RawMessage) {
 // Compare scalar fields as JSON tokens. Missing keys must not decode to
 // false or zero, and only an explicit null can mark the last page.
 func requireHistoryFields(raw []byte, want map[string]any) (map[string]json.RawMessage, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
-		return nil, err
+	// Check the envelope before decoding into a map, where the last
+	// occurrence of a key would silently replace an earlier one.
+	if !json.Valid(raw) {
+		return nil, fmt.Errorf("invalid history reply")
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	if first, err := d.Token(); err != nil || first != json.Delim('{') {
+		return nil, fmt.Errorf("expected history object")
+	}
+	fields := make(map[string]json.RawMessage, len(want))
+	for d.More() {
+		token, err := d.Token()
+		key, ok := token.(string)
+		if err != nil || !ok || fields[key] != nil {
+			return nil, fmt.Errorf("invalid or repeated history field")
+		}
+		var value json.RawMessage
+		if err := d.Decode(&value); err != nil {
+			return nil, err
+		}
+		fields[key] = value
 	}
 	for name, value := range want {
 		if !bytes.Equal(fields[name], wire(value)) {

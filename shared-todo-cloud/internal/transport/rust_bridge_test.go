@@ -176,16 +176,26 @@ func runRustCLIOutcome(t *testing.T, cli, home string, args ...string) (int, []b
 	var out, errOut bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errOut
+	cmd.WaitDelay = 2 * time.Second
+	started := time.Now()
 	err := cmd.Run()
-	if err == nil {
-		return 0, out.Bytes(), errOut.Bytes()
+	elapsed := time.Since(started)
+	code := -1
+	if cmd.ProcessState != nil {
+		code = cmd.ProcessState.ExitCode()
 	}
-	if exit, ok := err.(*exec.ExitError); ok {
-		return exit.ExitCode(), out.Bytes(), errOut.Bytes()
+	timedOut := ctx.Err() != nil
+	summary := historyDiagnostic(args, code, errOut.Bytes(), elapsed, timedOut)
+	if timedOut {
+		t.Fatal(summary)
 	}
-	t.Fatal("fixture CLI failed to start")
-	return 0, nil, nil
+	if _, exited := err.(*exec.ExitError); err != nil && !exited {
+		t.Fatalf("%s (command did not complete normally)", summary)
+	}
+	t.Log(summary)
+	return code, out.Bytes(), errOut.Bytes()
 }
+
 func TestRustCLIConfirmedAddCacheFailureDoesNotReportFailedAdd(t *testing.T) {
 	cli, bridge := os.Getenv("TODO_REMOTE_TEST_CLI"), os.Getenv("TODO_REMOTE_TEST_BRIDGE")
 	if cli == "" || bridge == "" {
@@ -547,10 +557,6 @@ func newHistoryReader(t *testing.T, c *Client, id string, pair historyPair) *his
 	}))
 	pc.use(t, pair)
 	return pc
-}
-
-func (pc *historyReader) cache() string {
-	return filepath.Join(pc.home, "todo.json")
 }
 
 func (pc *historyReader) use(t *testing.T, pair historyPair) {

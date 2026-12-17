@@ -20,6 +20,8 @@ func TestRollbackRestoreReceipt(t *testing.T) {
 		{"first item applied", 1, true, 2, `{"id":1,"apply":true,"saved":true,"restored_entries":2}`, true},
 		{"repeat applied", 1, true, 0, `{"id":1,"apply":true,"saved":false,"restored_entries":0}`, true},
 		{"empty preview", 2, false, 0, `{"id":2,"apply":false,"saved":false,"restored_entries":0}`, true},
+		{"duplicate count", 2, false, 1, `{"id":2,"apply":false,"saved":false,"restored_entries":5,"restored_entries":1}`, false},
+		{"conflicting apply", 2, false, 1, `{"id":2,"apply":true,"apply":false,"saved":false,"restored_entries":1}`, false},
 		{"number only", 1, false, 0, `{"id":1}`, false},
 		{"missing preview flags", 1, false, 102, `{"id":1,"restored_entries":102}`, false},
 		{"missing reapply fields", 1, true, 0, `{"id":1,"apply":true}`, false},
@@ -73,6 +75,7 @@ func TestRollbackHistoryPage(t *testing.T) {
 		{"missing entries", 2, 0, 20, nil, `{"id":2,"offset":0,"total":0,"next_offset":null}`, false},
 		{"null entries", 2, 0, 20, nil, `{"id":2,"offset":0,"total":0,"entries":null,"next_offset":null}`, false},
 		{"missing end", 2, 0, 20, one, `{"id":2,"offset":0,"total":1,"entries":[{"note":"a"}]}`, false},
+		{"conflicting end", 2, 0, 20, one, `{"id":2,"offset":0,"total":1,"entries":[{"note":"a"}],"next_offset":1,"next_offset":null}`, false},
 		{"extra cursor", 2, 0, 20, one, `{"id":2,"offset":0,"total":1,"entries":[{"note":"a"}],"next_offset":1}`, false},
 		{"early end", 1, 0, 2, three, `{"id":1,"offset":0,"total":3,"entries":[{"note":"a"},{"note":"a"}],"next_offset":null}`, false},
 		{"wrong cursor", 1, 0, 2, three, `{"id":1,"offset":0,"total":3,"entries":[{"note":"a"},{"note":"a"}],"next_offset":1}`, false},
@@ -104,6 +107,9 @@ func TestRollbackMissingFileError(t *testing.T) {
 		{"text mention", "todo_history: expected os error 2", false},
 		{"earlier error", "todo_history: missing (os error 2)\naccess denied (os error 5)", false},
 		{"trailing cause", "todo_history: missing (os error 2): retry failed", false},
+		{"two OS errors", "todo_history: access denied (os error 5) (os error 2)", false},
+		{"two lines", "todo_history: missing\nretry (os error 2)", false},
+		{"empty message", "todo_history:  (os error 2)", false},
 		{"other failure", "todo_history: archive bytes differ", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -128,6 +134,33 @@ func TestRollbackUnconfirmedOutcome(t *testing.T) {
 			_, err := requireHistoryFields([]byte(tc.response), map[string]any{"error": "todo_remote_commit_unconfirmed"})
 			if (err == nil) != tc.valid {
 				t.Fatalf("want valid=%t, got %v", tc.valid, err)
+			}
+		})
+	}
+}
+
+func TestRollbackHistoryErrorSource(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason, stderr string
+		match                bool
+	}{
+		{"size", "todo_store_too_large", "todo_store_too_large: shared ToDo exceeds 67108864 bytes (64 MiB)\n", true},
+		{"size from history", "todo_store_too_large", "todo_history: todo_store_too_large: limit", false},
+		{"size from IO", "todo_store_too_large", "todo_store_io: todo_store_too_large: x", false},
+		{"size mentioned", "todo_store_too_large", "expected todo_store_too_large", false},
+		{"revision", "todo_remote_cache_revision_mismatch", "todo_store_io: todo_remote_cache_revision_mismatch\r\n", true},
+		{"revision from history", "todo_remote_cache_revision_mismatch", "todo_history: todo_remote_cache_revision_mismatch", false},
+		{"revision with suffix", "todo_remote_cache_revision_mismatch", "todo_store_io: todo_remote_cache_revision_mismatch: retry", false},
+		{"damaged", "archive bytes differ", "todo_history: archive bytes differ", true},
+		{"damaged with OS cause", "archive bytes differ", "todo_history: archive bytes differ (os error 2)", false},
+		{"damaged from IO", "archive bytes differ", "todo_store_io: archive bytes differ", false},
+		{"fetch", "todo_remote_operation_failed", "todo_history: todo_remote_operation_failed", true},
+		{"fetch with suffix", "todo_remote_operation_failed", "todo_history: todo_remote_operation_failed: retry", false},
+		{"fetch on another line", "todo_remote_operation_failed", "todo_history: missing\ntodo_history: todo_remote_operation_failed", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := historyErrorMatches([]byte(tc.stderr), tc.reason); got != tc.match {
+				t.Fatalf("match=%t, want %t", got, tc.match)
 			}
 		})
 	}

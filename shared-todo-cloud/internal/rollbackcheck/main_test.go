@@ -29,8 +29,11 @@ func TestCheck(t *testing.T) {
 	first := group + "/PerReader"
 	rest := strings.Join(cases[1:], "")
 	run, pass := event("run", first), event("pass", first)
+	warning := `{"Action":"build-output","ImportPath":"fixture","Output":"warning"}` + "\n"
 	for _, tc := range []struct{ name, input string }{
 		{"complete", valid},
+		{"compiler warning", warning + valid},
+		{"swap first and last", prefix + cases[6] + strings.Join(cases[1:6], "") + cases[0] + end},
 		{"other case order", prefix + rest + cases[0] + end},
 		{"with output", prefix + run + event("output", first) + pass + rest + end},
 	} {
@@ -42,6 +45,9 @@ func TestCheck(t *testing.T) {
 	}
 	for _, tc := range []struct{ name, input string }{
 		{"empty", ""},
+		{"warning only", warning},
+		{"failed build", strings.Replace(warning, "build-output", "build-fail", 1) + valid},
+		{"test disguised as build output", prefix + event("build-output", first) + body + end},
 		{"incomplete JSON", valid + "{"},
 		{"missing package start", event("run", group) + body + end},
 		{"missing package end", prefix + body + event("pass", group)},

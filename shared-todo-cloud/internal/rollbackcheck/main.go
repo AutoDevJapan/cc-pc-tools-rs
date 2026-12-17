@@ -39,9 +39,17 @@ func check(r io.Reader) error {
 	lines := bufio.NewScanner(r)
 	lines.Buffer(make([]byte, 4096), 1<<20)
 	for line := 1; lines.Scan(); line++ {
-		var e struct{ Action, Package, Test, Output string }
+		var e struct{ Action, Package, Test, Output, ImportPath string }
 		if err := json.Unmarshal(lines.Bytes(), &e); err != nil {
 			return fmt.Errorf("line %d: invalid Go test JSON: %w", line, err)
+		}
+		// Build events use ImportPath instead of Package. Only accept
+		// compiler output before the selected package starts.
+		if e.Action == "build-fail" {
+			return fmt.Errorf("line %d: build failed", line)
+		}
+		if e.Action == "build-output" && e.ImportPath != "" && e.Output != "" && e.Package == "" && e.Test == "" && pkgState == pending {
+			continue
 		}
 		if e.Package != transport || pkgState == passed {
 			return fmt.Errorf("line %d: expected one %s run", line, transport)
@@ -119,5 +127,5 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	fmt.Println("TestHistoryRollback: all seven expected cases ran and passed exactly once")
+	fmt.Println("TestHistoryRollback passed. Each of the seven named cases ran once and then passed once. Case order is unrestricted.")
 }

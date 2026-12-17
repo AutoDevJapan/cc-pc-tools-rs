@@ -72,38 +72,48 @@ ID 1が103件なら、先頭の100件に続いて `--offset 100` で残り3件�
 <details>
 <summary>PowerShell 7で全ページを照合し、IDと件数だけを表示する例</summary>
 
-```powershell
-foreach ($id in 1, 2) {
-    $raw = todo.exe restore-history $id
-    if ($LASTEXITCODE -ne 0) { throw "ID $id の回収に失敗しました" }
-    $r = $raw | ConvertFrom-Json -AsHashtable -ErrorAction Stop
-    if ($r.id -isnot [long] -or $r.id -ne $id -or $r.apply -isnot [bool] -or $r.apply -or
-        $r.saved -isnot [bool] -or $r.saved -or $r.restored_entries -isnot [long] -or $r.restored_entries -lt 0) {
-        throw "ID $id の回収結果を確認してください"
-    }
+`todo.exe` の出力はUTF-8です。PowerShellがCP932で読み取ると、JSONの解析に失敗したり、件数が合っていても本文が文字化けしたりします。
+この例では読み取り中だけ `[Console]::OutputEncoding` をUTF-8に設定し、エラー時も元に戻します。
+Windows PowerShell 5.1は `ConvertFrom-Json -AsHashtable` に対応していません。
 
-    $offset = 0
-    $total = $null
-    while ($true) {
-        $raw = todo.exe history $id --offset $offset --limit 100
-        if ($LASTEXITCODE -ne 0) { throw "ID $id の読み取りに失敗しました" }
-        $p = $raw | ConvertFrom-Json -AsHashtable -ErrorAction Stop
-        if ($null -eq $total) { $total = $p.total }
-        if ($p.id -isnot [long] -or $p.id -ne $id -or $p.offset -isnot [long] -or
-            $p.offset -ne $offset -or $p.total -isnot [long] -or $p.total -ne $total -or
-            $total -lt $r.restored_entries -or
-            $p.entries -isnot [array] -or !$p.ContainsKey('next_offset')) {
-            throw "ID $id のページが一致しません"
+```powershell
+$previousEncoding = [Console]::OutputEncoding
+try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    foreach ($id in 1, 2) {
+        $raw = todo.exe restore-history $id
+        if ($LASTEXITCODE -ne 0) { throw "ID $id の回収に失敗しました" }
+        $r = $raw | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+        if ($r.id -isnot [long] -or $r.id -ne $id -or $r.apply -isnot [bool] -or $r.apply -or
+            $r.saved -isnot [bool] -or $r.saved -or $r.restored_entries -isnot [long] -or $r.restored_entries -lt 0) {
+            throw "ID $id の回収結果を確認してください"
         }
-        $offset += $p.entries.Count
-        if ($null -eq $p.next_offset) { break }
-        if ($p.entries.Count -eq 0 -or $p.next_offset -isnot [long] -or
-            $p.next_offset -ne $offset -or $offset -ge $total) {
-            throw "ID $id の次ページの位置が不正です"
+
+        $offset = 0
+        $total = $null
+        while ($true) {
+            $raw = todo.exe history $id --offset $offset --limit 100
+            if ($LASTEXITCODE -ne 0) { throw "ID $id の読み取りに失敗しました" }
+            $p = $raw | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+            if ($null -eq $total) { $total = $p.total }
+            if ($p.id -isnot [long] -or $p.id -ne $id -or $p.offset -isnot [long] -or
+                $p.offset -ne $offset -or $p.total -isnot [long] -or $p.total -ne $total -or
+                $total -lt $r.restored_entries -or
+                $p.entries -isnot [array] -or !$p.ContainsKey('next_offset')) {
+                throw "ID $id のページが一致しません"
+            }
+            $offset += $p.entries.Count
+            if ($null -eq $p.next_offset) { break }
+            if ($p.entries.Count -eq 0 -or $p.next_offset -isnot [long] -or
+                $p.next_offset -ne $offset -or $offset -ge $total) {
+                throw "ID $id の次ページの位置が不正です"
+            }
         }
+        if ($offset -ne $total) { throw "ID $id の総件数が一致しません" }
+        "ID $id  退避分 $($r.restored_entries) 件  合計 $total 件"
     }
-    if ($offset -ne $total) { throw "ID $id の総件数が一致しません" }
-    "ID $id  退避分 $($r.restored_entries) 件  合計 $total 件"
+} finally {
+    [Console]::OutputEncoding = $previousEncoding
 }
 ```
 

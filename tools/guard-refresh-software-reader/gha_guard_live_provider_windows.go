@@ -47,44 +47,42 @@ func ghaGuardLiveRedirected(ctx context.Context,api,object *http.Client,endpoint
     return raw,nil
 }
 
+type ghaGuardObjectReadError struct{ error }
+
+func (e ghaGuardObjectReadError) Unwrap() error { return e.error }
+
 func ghaGuardLiveRedirectedDetailed(ctx context.Context,api,object *http.Client,endpoint string,limit int64) ([]byte,error) {
     if ctx==nil||ctx.Err()!=nil||api==nil||object==nil||limit<1||limit>ghaGuardArchiveLimit||!strings.HasPrefix(endpoint,"https://api.github.com/repos/AutoDevJapan/cc-pc-tools-rs/actions/") {return nil,errGHAGuardUnqualified}
     req,err:=http.NewRequestWithContext(ctx,http.MethodGet,endpoint,nil);if err!=nil{return nil,errGHAGuardUnqualified}
     req.Header.Set("Accept","application/vnd.github+json")
     req.Header.Set("X-GitHub-Api-Version","2022-11-28")
-    once:=*api;once.CheckRedirect=func(*http.Request,[]*http.Request)error{return http.ErrUseLastResponse}
     phase:=ghaGuardLiveHTTPPhase(endpoint)
-    response,err:=once.Do(req)
+    response,err:=ghaGuardDoOnce(api,req)
     if err!=nil||response==nil||response.Body==nil {
-        var closeErr error;if response!=nil&&response.Body!=nil {closeErr=response.Body.Close()}
-        return nil,ghaGuardResponseFailure(errGHAGuardUnqualified,closeErr,ctx.Err())
+        return nil, ghaGuardResponseFailure(errGHAGuardUnqualified, ghaGuardCloseFailedResponse(response, err), ctx.Err())
     }
     if response.StatusCode!=http.StatusFound {
-        closeErr:=response.Body.Close()
-        if closeErr!=nil{return nil,errors.Join(ghaGuardHTTPFailure(phase,response.StatusCode),errGHAGuardResponseCleanup,ctx.Err())}
-        return nil,errors.Join(ghaGuardHTTPFailure(phase,response.StatusCode),ctx.Err())
+        failure := ghaGuardHTTPFailureWithBackoff(phase, response.StatusCode, len(response.Header.Values("Retry-After")) > 0)
+        return nil, ghaGuardResponseFailure(failure, response.Body.Close(), ctx.Err())
     }
     location:=response.Header.Get("Location");closeErr:=response.Body.Close()
     if closeErr!=nil{return nil,errors.Join(errGHAGuardUnqualified,errGHAGuardResponseCleanup,ctx.Err())}
     if ctx.Err()!=nil{return nil,errors.Join(errGHAGuardUnqualified,ctx.Err())}
     target,err:=ghaGuardLiveRedirectURL(location);if err!=nil{return nil,errGHAGuardUnqualified}
     download,err:=http.NewRequestWithContext(ctx,http.MethodGet,target.String(),nil);if err!=nil{return nil,errGHAGuardUnqualified}
-    noRedirect:=*object;noRedirect.Jar=nil;noRedirect.CheckRedirect=func(*http.Request,[]*http.Request)error{return http.ErrUseLastResponse}
-    response,err=noRedirect.Do(download)
+    downloadClient:=*object;downloadClient.Jar=nil
+    response,err=ghaGuardDoOnce(&downloadClient,download)
     if err!=nil||response==nil||response.Body==nil {
-        var closeErr error;if response!=nil&&response.Body!=nil {closeErr=response.Body.Close()}
-        return nil,ghaGuardResponseFailure(errGHAGuardUnqualified,closeErr,ctx.Err())
+        return nil, ghaGuardObjectReadError{ghaGuardResponseFailure(errGHAGuardUnqualified, ghaGuardCloseFailedResponse(response, err), ctx.Err())}
     }
     if response.StatusCode!=http.StatusOK {
-        closeErr:=response.Body.Close()
-        if closeErr!=nil{return nil,errors.Join(ghaGuardHTTPFailure(phase+"_object",response.StatusCode),errGHAGuardResponseCleanup,ctx.Err())}
-        return nil,errors.Join(ghaGuardHTTPFailure(phase+"_object",response.StatusCode),ctx.Err())
+        failure := ghaGuardHTTPFailureWithBackoff(phase+"_object", response.StatusCode, len(response.Header.Values("Retry-After")) > 0)
+        return nil, ghaGuardResponseFailure(failure, response.Body.Close(), ctx.Err())
     }
     raw,readErr:=io.ReadAll(io.LimitReader(response.Body,limit+1));closeErr=response.Body.Close()
     if readErr!=nil||closeErr!=nil||int64(len(raw))>limit||ctx.Err()!=nil {
         clear(raw)
-        if closeErr!=nil{return nil,errors.Join(errGHAGuardUnqualified,errGHAGuardResponseCleanup,ctx.Err())}
-        return nil,errors.Join(errGHAGuardUnqualified,ctx.Err())
+        return nil, ghaGuardObjectReadError{ghaGuardResponseFailure(errGHAGuardUnqualified,closeErr,ctx.Err())}
     }
     return raw,nil
 }

@@ -17,6 +17,7 @@ import (
     "unicode"
     "strings"
     "sync"
+    "sync/atomic"
     "time"
 
     "github.com/sigstore/sigstore-go/pkg/bundle"
@@ -27,16 +28,14 @@ import (
 )
 
 // The producer files must carry exactly these reviewed blobs at the admitted run
-// revision; being a descendant of a reviewed commit alone is insufficient.
-// The workflow and README differ from the first reviewed text only in the
-// retention of the capture artifact (seven days instead of one).
+// revision. The comparison with the approved base also establishes the ancestry.
 type dsRunnerProducerFile struct{Path,Blob string}
 var dsRunnerProducerFiles = []dsRunnerProducerFile{
-    {".github/workflows/task-runner-capture.yml","3df46a044078fc0ad5cb189e042c1b7f00c81384"},
-    {"tools/task-runner-capture/README.md","bb7c4f6120146fd93ddd3a0b3a0695217ef52e17"},
+    {".github/workflows/task-runner-capture.yml","0a1f3086c78c53b6b7fadaf9610bbfce6d782f7d"},
+    {"tools/task-runner-capture/README.md","c8476c56263c0173f73535e18bb2d38d809a44cf"},
     {"tools/task-runner-capture/go.mod","d1acf495f8a291b2d8f84708e17082ace7c14671"},
-    {"tools/task-runner-capture/main_windows.go","aac49589adaefd3a8f8269950e341b41ff67d9fa"},
-    {"tools/task-runner-capture/main_windows_test.go","d502c679cb98644e0ee1e02a12403de2858ff294"},
+    {"tools/task-runner-capture/main_windows.go","d9c639a587601db3dee57575ec56c26342bc8773"},
+    {"tools/task-runner-capture/main_windows_test.go","d9df470f7c2567fca855ccbcc8121b533faa761e"},
 }
 const dsRunnerAPI = "https://api.github.com/repos/AutoDevJapan/cc-pc-tools-rs"
 func dsRunnerAllowed(req *http.Request,p dsRunnerCapturePin)bool{
@@ -74,8 +73,7 @@ func(s *dsRunnerCredential)RoundTrip(req *http.Request)(*http.Response,error){
     owned:=true;defer func(){if owned{release()}}()
     response,err:=base.RoundTrip(clone)
     if err!=nil||response==nil||response.Body==nil{
-        var closeErr error;if response!=nil&&response.Body!=nil{closeErr=response.Body.Close()}
-        return nil,dsRunnerResponseError(errDSRunnerEvidence,closeErr,clean.Err())
+        return nil, ghaGuardResponseFailure(errDSRunnerEvidence, ghaGuardCloseFailedResponse(response, err), clean.Err())
     }
     response.Request=req;response.Body=&ghaGuardCredentialBody{body:response.Body,release:release};owned=false
     return response,nil
@@ -127,15 +125,76 @@ func openDSRunnerAuthority(ctx context.Context,p dsRunnerCapturePin)(result *dsR
     session.mu.Lock();session.ready=true;session.mu.Unlock()
     result=&dsRunnerAuthority{session:session,client:client,pin:p};issued=true;return result,nil
 }
-func dsRunnerHTTPBytes(ctx context.Context,client *http.Client,endpoint string,limit int64)([]byte,error){
+const dsRunnerReadRetryDelay = 250 * time.Millisecond
+
+type dsRunnerTemporaryReadError struct{ error }
+
+func (e dsRunnerTemporaryReadError) Unwrap() error { return e.error }
+
+func dsRunnerTemporaryRead(err error, status int, hasRetryAfter bool) error {
+	switch status {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		if !hasRetryAfter {
+			return dsRunnerTemporaryReadError{err}
+		}
+	}
+	return err
+}
+
+// Retry a read once, after the first response is closed. The original
+// qualification deadline covers both attempts and the wait between them.
+func dsRunnerReadWithRetry(ctx context.Context, read func() ([]byte, error)) ([]byte, error) {
+	if ctx == nil {
+		return nil, errDSRunnerEvidence
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(errDSRunnerEvidence, err)
+	}
+	raw, err := read()
+	var temporary dsRunnerTemporaryReadError
+	if !errors.As(err, &temporary) || dsRunnerCleanupFact(err) {
+		return raw, err
+	}
+	clear(raw)
+	if ctx.Err() != nil {
+		return nil, errors.Join(err, ctx.Err())
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= dsRunnerReadRetryDelay {
+		return nil, err
+	}
+	timer := time.NewTimer(dsRunnerReadRetryDelay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return nil, errors.Join(err, ctx.Err())
+	case <-timer.C:
+		if ctx.Err() != nil {
+			return nil, errors.Join(err, ctx.Err())
+		}
+		return read()
+	}
+}
+
+func dsRunnerHTTPBytes(ctx context.Context, client *http.Client, endpoint string, limit int64) ([]byte, error) {
+	return dsRunnerReadWithRetry(ctx, func() ([]byte, error) {
+		return dsRunnerHTTPBytesOnce(ctx, client, endpoint, limit)
+	})
+}
+
+func dsRunnerHTTPBytesOnce(ctx context.Context,client *http.Client,endpoint string,limit int64)([]byte,error){
     if ctx==nil||ctx.Err()!=nil||client==nil||limit<1||limit>64<<20{return nil,errDSRunnerEvidence}
     request,err:=http.NewRequestWithContext(ctx,http.MethodGet,endpoint,nil);if err!=nil{return nil,errDSRunnerEvidence}
     request.Header.Set("Accept","application/vnd.github+json");request.Header.Set("X-GitHub-Api-Version","2022-11-28")
     phase:=dsRunnerEndpointPhase(endpoint)
-    isolated:=*client;isolated.CheckRedirect=func(*http.Request,[]*http.Request)error{return http.ErrUseLastResponse}
-    response,err:=isolated.Do(request)
-    if err!=nil||response==nil||response.Body==nil{var closeErr error;if response!=nil&&response.Body!=nil{closeErr=response.Body.Close()};return nil,dsRunnerResponseError(dsRunnerEvidenceReason(phase,"unavailable"),closeErr,ctx.Err())}
-    if response.StatusCode!=http.StatusOK{return nil,dsRunnerResponseError(dsRunnerHTTPEvidence(phase,response.StatusCode),response.Body.Close(),ctx.Err())}
+    response,err:=ghaGuardDoOnce(client,request)
+    if err != nil || response == nil || response.Body == nil {
+		closeErr := ghaGuardCloseFailedResponse(response, err)
+		return nil, dsRunnerResponseError(dsRunnerEvidenceReason(phase, "unavailable"), closeErr, ctx.Err())
+	}
+    if response.StatusCode != http.StatusOK {
+		failure := dsRunnerResponseError(dsRunnerHTTPEvidence(phase, response.StatusCode), response.Body.Close(), ctx.Err())
+		return nil, dsRunnerTemporaryRead(failure, response.StatusCode, len(response.Header.Values("Retry-After")) > 0)
+	}
     if !ghaGuardSinglePageLink(response.Header){return nil,dsRunnerResponseError(dsRunnerEvidenceReason(phase,"paginated"),response.Body.Close(),ctx.Err())}
     raw,readErr:=io.ReadAll(io.LimitReader(response.Body,limit+1));closeErr:=response.Body.Close()
     if readErr!=nil||closeErr!=nil||int64(len(raw))>limit||ctx.Err()!=nil{
@@ -148,6 +207,26 @@ func dsRunnerServerJSON(ctx context.Context,client *http.Client,endpoint string,
     raw,err:=dsRunnerHTTPBytes(ctx,client,endpoint,2<<20);if err!=nil{return err};defer clear(raw)
     if dsRunnerDecodeServerJSON(raw,out)!=nil{return dsRunnerEvidenceReason(dsRunnerEndpointPhase(endpoint),"malformed")}
     return nil
+}
+
+func dsRunnerReadRedirected(ctx context.Context, api, object *http.Client, endpoint string, limit int64) ([]byte, error) {
+	return dsRunnerReadWithRetry(ctx, func() ([]byte, error) {
+		raw, err := ghaGuardLiveRedirectedDetailed(ctx, api, object, endpoint, limit)
+		if err == nil {
+			return raw, nil
+		}
+		phase := dsRunnerEndpointPhase(endpoint)
+		var objectFailure ghaGuardObjectReadError
+		if errors.As(err, &objectFailure) {
+			phase += "_object"
+		}
+		failure := dsRunnerLiveFailure(phase, err)
+		var status *ghaGuardHTTPStatusError
+		if errors.As(err, &status) && status != nil {
+			failure = dsRunnerTemporaryRead(failure, status.status, status.hasRetryAfter)
+		}
+		return nil, failure
+	})
 }
 // Server documents allow extra API fields, but never duplicate/case-folded keys
 // in any nested object. Producer-owned JSON uses stricter canonical decoding.
@@ -262,6 +341,21 @@ func dsRunnerVerifySignedSubjects(ctx context.Context,trusted root.TrustedMateri
     for _,sha:=range []string{p.OutputSHA,p.ProofSHA,p.CaptureSHA}{value,e:=hex.DecodeString(sha);if e!=nil{return errDSRunnerEvidence};result,e:=verifier.Verify(&signed,verify.NewPolicy(verify.WithArtifactDigest("sha256",value),verify.WithCertificateIdentity(identity)));if e!=nil{return errors.Join(errDSRunnerEvidence,e)};if result==nil||result.Statement==nil||result.Signature==nil||result.Signature.Certificate==nil||result.Statement.GetType()!="https://in-toto.io/Statement/v1"||result.Statement.GetPredicateType()!="https://slsa.dev/provenance/v1"{return errDSRunnerEvidence};subjects:=result.Statement.GetSubject();if len(subjects)!=3{return errDSRunnerEvidence};seen:=map[string]bool{};for _,subject:=range subjects{if subject==nil||seen[subject.GetName()]||expected[subject.GetName()]==""||len(subject.GetDigest())!=1||subject.GetDigest()["sha256"]!=expected[subject.GetName()]{return errDSRunnerEvidence};seen[subject.GetName()]=true}}
     if ctx.Err()!=nil{return errors.Join(errDSRunnerEvidence,ctx.Err())};return nil
 }
+func dsRunnerFetchTrustedRoot(ctx context.Context, client *http.Client) (*root.TrustedRoot, error) {
+	var closeFailed atomic.Bool
+	observed := ghaGuardTrackResponseCloses(client, &closeFailed)
+	opts := tuf.DefaultOptions().WithDisableLocalCache().WithContext(ctx).
+		WithFetcher(ghaGuardNewTUFRequestFetcher(ctx, &observed))
+	trusted, err := root.FetchTrustedRootWithOptions(opts)
+	if closeFailed.Load() {
+		return nil, dsRunnerResponseError(dsRunnerEvidenceReason("trust_root", "unavailable"), errDSRunnerCleanup, ctx.Err())
+	}
+	if err != nil || trusted == nil || ctx.Err() != nil {
+		return nil, dsRunnerResponseError(dsRunnerEvidenceReason("trust_root", "unavailable"), nil, ctx.Err())
+	}
+	return trusted, nil
+}
+
 // The normal opener reads the owner credential. The parameter is a package-private
 // seam: owned tests run the fixed evidence flow against synthetic or hosted server
 // data through it. It supplies no pin, path, hash or permission, and the pin is
@@ -288,15 +382,14 @@ func openDSRunnerCandidateWith(ctx context.Context,p dsRunnerCapturePin,open dsR
     size,err:=dsRunnerServerMatches(ctx,client,p,time.Now().UTC());if err!=nil{return nil,err}
     objectTransport:=&http.Transport{Proxy:nil,TLSHandshakeTimeout:10*time.Second,ResponseHeaderTimeout:15*time.Second};defer objectTransport.CloseIdleConnections()
     object:=&http.Client{Transport:objectTransport,Timeout:30*time.Second}
-    log,err:=ghaGuardLiveRedirectedDetailed(ctx,client,object,fmt.Sprintf("%s/actions/jobs/%d/logs",dsRunnerAPI,p.JobID),8<<20);if err!=nil{return nil,dsRunnerLiveFailure("job_log",err)};defer clear(log)
+    log,err:=dsRunnerReadRedirected(ctx,client,object,fmt.Sprintf("%s/actions/jobs/%d/logs",dsRunnerAPI,p.JobID),8<<20);if err!=nil{return nil,err};defer clear(log)
     if dsRunnerPublicationFromLog(log,p)!=nil{return nil,dsRunnerEvidenceReason("job_log","mismatch")}
-    archive,err:=ghaGuardLiveRedirectedDetailed(ctx,client,object,fmt.Sprintf("%s/actions/artifacts/%d/zip",dsRunnerAPI,p.ArtifactID),size);if err!=nil{return nil,dsRunnerLiveFailure("artifact",err)};defer clear(archive)
+    archive,err:=dsRunnerReadRedirected(ctx,client,object,fmt.Sprintf("%s/actions/artifacts/%d/zip",dsRunnerAPI,p.ArtifactID),size);if err!=nil{return nil,err};defer clear(archive)
     if int64(len(archive))!=size{return nil,dsRunnerEvidenceReason("artifact","mismatch")}
     held,err:=dsRunnerReadArchive(ctx,archive,p);if err!=nil{return nil,errors.Join(err,dsRunnerPhaseFailure("archive","mismatch"))};defer held.erase()
     attestation,err:=dsRunnerHTTPBytes(ctx,client,dsRunnerAPI+"/attestations/sha256:"+p.OutputSHA+"?per_page=100",8<<20);if err!=nil{return nil,err};defer clear(attestation)
     rawBundle,err:=ghaFreshBundleFromJSON(attestation,ghaGuardPublicationRecord{OutputSHA:p.OutputSHA,AttestationID:p.AttestationID});if err!=nil{return nil,dsRunnerEvidenceReason("attestation","mismatch")};defer clear(rawBundle)
-    opts:=tuf.DefaultOptions().WithDisableLocalCache().WithContext(ctx).WithFetcher(ghaGuardNewTUFRequestFetcher(ctx,object))
-    trusted,err:=root.FetchTrustedRootWithOptions(opts);if err!=nil{return nil,dsRunnerEvidenceReason("trust_root","unavailable")}
+    trusted,err:=dsRunnerFetchTrustedRoot(ctx,object);if err!=nil{return nil,err}
     if dsRunnerVerifySignedSubjects(ctx,trusted,rawBundle,p)!=nil{return nil,dsRunnerEvidenceReason("signature","mismatch")}
     afterSize,err:=dsRunnerServerMatches(ctx,client,p,time.Now().UTC());if err!=nil{return nil,err}
     if afterSize!=size||ctx.Err()!=nil||authority.client!=client||digest(archive)!=p.ArchiveSHA||digest(held.payload)!=p.OutputSHA{return nil,dsRunnerEvidenceReason("recheck","mismatch")}

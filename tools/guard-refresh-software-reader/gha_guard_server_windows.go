@@ -12,31 +12,106 @@ import (
     "net/http"
     "strings"
     "sync"
+    "sync/atomic"
     "time"
 )
 
-// Only a fixed phase and numeric HTTP status are retained. No URL,
-// response body, redirect location or credential enters this error.
+// Retain only a fixed phase, numeric status and whether the server requested
+// a delay. No URL, response body, header value or credential enters this error.
 var errGHAGuardResponseCleanup = errors.New("guard_github_response_cleanup_failed")
 
-type ghaGuardHTTPStatusError struct { phase string; status int }
+type ghaGuardHTTPStatusError struct {
+	phase         string
+	status        int
+	hasRetryAfter bool
+}
 func (e *ghaGuardHTTPStatusError) Error() string {
     if e==nil {return "guard_github_http_unavailable"}
     return fmt.Sprintf("guard_github_%s_http_%d",e.phase,e.status)
 }
 func ghaGuardHTTPFailure(phase string,status int) error {
+	return ghaGuardHTTPFailureWithBackoff(phase, status, false)
+}
+func ghaGuardHTTPFailureWithBackoff(phase string, status int, hasRetryAfter bool) error {
     switch phase {
     case "credential_owner","authenticated_run","authenticated_runs","authenticated_metadata","metadata","job_log","job_log_object","artifact","artifact_object","source_metadata":
     default:return errGHAGuardUnqualified
     }
     if status<100||status>599{return errGHAGuardUnqualified}
-    return errors.Join(errGHAGuardUnqualified,&ghaGuardHTTPStatusError{phase:phase,status:status})
+    return errors.Join(errGHAGuardUnqualified, &ghaGuardHTTPStatusError{phase: phase, status: status, hasRetryAfter: hasRetryAfter})
 }
 
 // Preserve close failures as a fixed marker without exposing the raw error.
 func ghaGuardResponseFailure(primary,closeErr,contextErr error) error {
     if closeErr!=nil{return errors.Join(primary,errGHAGuardResponseCleanup,contextErr)}
     return errors.Join(primary,contextErr)
+}
+
+func ghaGuardCloseFailedResponse(response *http.Response, transportErr error) error {
+	if response != nil && response.Body != nil {
+		if err := response.Body.Close(); err != nil {
+			return errGHAGuardResponseCleanup
+		}
+	}
+	if errors.Is(transportErr, errGHAGuardResponseCleanup) {
+		return errGHAGuardResponseCleanup
+	}
+	return nil
+}
+
+// Observe body closes even when http.Client or the TUF fetcher consumes
+// the response internally. Keep a fixed cleanup fact, never a transport error.
+type ghaGuardResponseCloseTracker struct {
+	base   http.RoundTripper
+	failed *atomic.Bool
+}
+
+type ghaGuardCloseTrackedBody struct {
+	io.ReadCloser
+	failed *atomic.Bool
+}
+
+func (b *ghaGuardCloseTrackedBody) Close() error {
+	err := b.ReadCloser.Close()
+	if err != nil {
+		b.failed.Store(true)
+	}
+	return err
+}
+
+func (t ghaGuardResponseCloseTracker) RoundTrip(req *http.Request) (*http.Response, error) {
+	response, err := t.base.RoundTrip(req)
+	if err != nil {
+		if ghaGuardCloseFailedResponse(response, err) != nil {
+			t.failed.Store(true)
+		}
+		return nil, err
+	}
+	if response != nil && response.Body != nil {
+		response.Body = &ghaGuardCloseTrackedBody{ReadCloser: response.Body, failed: t.failed}
+	}
+	return response, nil
+}
+
+func ghaGuardTrackResponseCloses(client *http.Client, failed *atomic.Bool) http.Client {
+	copy := *client
+	base := copy.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	copy.Transport = ghaGuardResponseCloseTracker{base: base, failed: failed}
+	return copy
+}
+
+func ghaGuardDoOnce(client *http.Client, request *http.Request) (*http.Response, error) {
+	var closeFailed atomic.Bool
+	single := ghaGuardTrackResponseCloses(client, &closeFailed)
+	single.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	response, err := single.Do(request)
+	if closeFailed.Load() {
+		err = errors.Join(err, errGHAGuardResponseCleanup)
+	}
+	return response, err
 }
 
 // Never forward an injected callback error. Only allowlisted HTTP phases,

@@ -198,6 +198,7 @@ type Runner struct {
 	ProcessAlive                func(uint32, uint64) bool
 	Civ6Verify                  func(path, sha256 string) error
 	AgentResultGuard            func(context.Context, string) bool
+	formatAgentResult           func(context.Context, string) (string, error)
 	SeparatedScheduler          bool
 	ConversationReceiverOnly    bool
 	TaskQuestion                *taskQuestionRegistry
@@ -1018,7 +1019,7 @@ func main() {
 		os.Exit(historyAttachmentCLI(os.Args[2:], os.Stdout))
 	}
 	if len(os.Args) > 1 && os.Args[1] == "agent-result" {
-		os.Exit(agentResultCLI(os.Args[2:], os.Stdout))
+		os.Exit(agentResultCLI(os.Args[2:], os.Stdout, windowsAgentResultFormatter()))
 	}
 	if len(os.Args) > 1 && os.Args[1] == "history-inventory" {
 		os.Exit(historyInventoryCLI(os.Args[2:], os.Stdout))
@@ -1090,6 +1091,7 @@ func main() {
 		os.Exit(1)
 	}
 	runner := &Runner{Config: cfg, State: state, Client: &http.Client{Timeout: 6 * time.Second}, Token: token, Base: "https://discord.com/api/v10", Run: runCommand, Now: time.Now, TodoPath: "D:/CC/Tools/todo/todo.json"}
+	runner.formatAgentResult = windowsAgentResultFormatter()
 	budget := normalTickBudget
 	if operation == "" {
 		budget = periodicTickBudget

@@ -14,7 +14,7 @@ import (
 )
 
 func TestConversationReceiverRejectsArgumentsBeforeLoading(t *testing.T) {
-	for _, args := range [][]string{{"--config", "elsewhere"}, {"--notify"}, {"--once"}, {"ask"}} {
+	for _, args := range [][]string{{"--config", "elsewhere"}, {"--notify"}, {"--once"}, {"ask"}, {"--drain-agent-results", "--notify"}} {
 		loaded := false
 		var out strings.Builder
 		code := conversationReceiverCLIWith(args, &out, func() (*Runner, func(), error) {
@@ -24,6 +24,26 @@ func TestConversationReceiverRejectsArgumentsBeforeLoading(t *testing.T) {
 		if code != 2 || loaded {
 			t.Fatal("receiver accepted another scope or loaded before argument validation", args, code)
 		}
+	}
+}
+
+func TestConversationReceiverHelpDoesNotLoadState(t *testing.T) {
+	var out strings.Builder
+	code := conversationReceiverCLIWith([]string{"--help"}, &out, func() (*Runner, func(), error) {
+		t.Fatal("launcher compatibility check opened state")
+		return nil, nil, nil
+	})
+	if code != 0 || out.String() != "usage: unattended-runner conversation-receiver-tick [--drain-agent-results]\n" {
+		t.Fatalf("launcher compatibility check failed: %d %s", code, &out)
+	}
+}
+
+func TestConversationReceiverResultTickReservesTimeBeforeNextMinute(t *testing.T) {
+	observationBudget := periodicAgentResultBudget - agentResultMinimumSendBudget - agentResultObservationSlack
+	if conversationReceiverResultTickBudget >= conversationPollInterval ||
+		conversationReceiverResultTickBudget-periodicAgentResultBudget <= conversationPollStageBudget ||
+		observationBudget <= agentWatchReadBudget {
+		t.Fatal("the periodic receiver must leave time for a source check, delivery, and the next scheduled tick")
 	}
 }
 

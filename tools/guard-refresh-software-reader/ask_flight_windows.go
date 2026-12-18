@@ -33,7 +33,7 @@ type askJobAccounting struct {
 	Faults, Total, Active, Terminated      uint32
 }
 
-// Strict collection is requested only by the fixed fresh-guard inspection.
+// Fixed workers can require full Job evidence.
 // Faults can only remove evidence and are package-private test controls.
 type askStrictJobKey struct{}
 type askStrictJobFaultKey struct{}
@@ -67,7 +67,7 @@ type askStrictJobCollector struct {
     members map[uint32]askStrictJobMember
     unknown bool
     faults *askStrictJobFaults
-    historyObservation *unslopHistoryCollectionObservation
+    observation *askStrictJobObservation
 }
 
 func askStrictProcessCreation(kernel *syscall.LazyDLL,handle syscall.Handle,pid uint32) (uint64,bool) {
@@ -190,8 +190,8 @@ func (c *askStrictJobCollector) finish(kernel *syscall.LazyDLL,job uintptr,deadl
     rootMember,rootHeld:=c.members[c.root]
     if !rootHeld||rootMember.created==0||final.Total==0||uint64(final.Total)!=uint64(len(c.members))||signalled!=len(c.members) {c.unknown=true}
     if c.faults!=nil {c.faults.finalTotal=final.Total;c.faults.finalActive=final.Active;c.faults.finalHeld=len(c.members);c.faults.finalSignalled=signalled;c.faults.finalRootCreation=rootMember.created;c.faults.zeroObserved=zero;c.faults.finalQueryOK=ok!=0}
-    if c.historyObservation != nil {
-        *c.historyObservation = unslopHistoryCollectionObservation{
+    if c.observation != nil {
+        *c.observation = askStrictJobObservation{
             rootPID: c.root, rootCreation: rootMember.created,
             observed: uint32(len(c.members)), signalled: uint32(signalled),
             total: final.Total, totalKnown: ok != 0, collected: !c.unknown,
@@ -372,12 +372,21 @@ func askOwnedChildAt(ctx context.Context, cwd, executable string, args ...string
 
 type askReadyCapture struct {
 	askGitOutput
-	ready chan []byte
-	sent  bool
-	first []byte
+	ready    chan []byte
+	sent     bool
+	first    []byte
+	eof      bool
+	producer *askProducerExchange
 }
 
 func (w *askReadyCapture) ReadFrom(r io.Reader) (int64, error) {
+	if w.producer != nil {
+		defer func() {
+			if !w.eof || !w.sent || w.Len() == 0 {
+				_ = w.producer.Close()
+			}
+		}()
+	}
 	var total int64
 	buf := make([]byte, 4096)
 	defer clear(buf)
@@ -391,6 +400,7 @@ func (w *askReadyCapture) ReadFrom(r io.Reader) (int64, error) {
 			}
 		}
 		if e == io.EOF {
+			w.eof = true
 			return total, nil
 		}
 		if e != nil {
@@ -400,39 +410,52 @@ func (w *askReadyCapture) ReadFrom(r io.Reader) (int64, error) {
 }
 
 func (w *askReadyCapture) Write(p []byte) (int, error) {
-	n, e := w.askGitOutput.Write(p)
-	if e == nil && !w.sent {
+	if w.producer != nil && w.sent && len(p) > 0 {
+		w.producer.observeTail()
+	}
+	n, err := w.askGitOutput.Write(p)
+	if err == nil && !w.sent {
 		if i := bytes.IndexByte(w.Bytes(), '\n'); i >= 0 {
 			w.sent = true
 			w.first = append([]byte(nil), w.Bytes()[:i]...)
-			w.ready <- append([]byte(nil), w.Bytes()[:i]...)
 			remainder := append([]byte(nil), w.Bytes()[i+1:]...)
+			if w.producer != nil {
+				w.limit -= i + 1
+				if len(remainder) > 0 {
+					w.producer.observeTail()
+				}
+			}
 			clear(w.Bytes())
 			w.Buffer.Reset()
 			w.Buffer.Write(remainder)
 			clear(remainder)
+			w.ready <- append([]byte(nil), w.first...)
 		}
 	}
-	return n, e
+	return n, err
 }
 
-func askOwnedChildWithHandshake(ctx context.Context, executable string, onReady func([]byte) bool, args ...string) (result askChildResult) {
+func askOwnedChildWithHandshake(ctx context.Context, executable string, onReady func([]byte) bool, args ...string) askChildResult {
+	return askRunOwnedChild(ctx, executable, onReady, nil, args...)
+}
+
+func askRunOwnedChild(ctx context.Context, executable string, onReady func([]byte) bool, producer *askProducerExchange, args ...string) (result askChildResult) {
 	result.Exit = -1
 	strict, _ := ctx.Value(askStrictJobKey{}).(bool)
 	historyRequested := ctx.Value(unslopHistoryProtocolKey{}) != nil
-	strict = strict || historyRequested
+	capture, hasCapture := ctx.Value(askChildCaptureKey{}).(askChildCapture)
+	if (hasCapture || historyRequested) && (onReady != nil || producer != nil) || onReady != nil && producer != nil {
+		return
+	}
+	strict = strict || historyRequested || producer != nil
 	var strictCollector *askStrictJobCollector
 	if strict {
 		faults, _ := ctx.Value(askStrictJobFaultKey{}).(*askStrictJobFaults)
 		strictCollector = &askStrictJobCollector{members: make(map[uint32]askStrictJobMember), faults: faults}
 	}
-	capture, hasCapture := ctx.Value(askChildCaptureKey{}).(askChildCapture)
-	if hasCapture && onReady != nil {
-		return
-	}
 	var captured *askCaptureOutput
 	var history *unslopHistoryExchange
-	var historyStdin *unslopHistoryStdin
+	var ownedStdin *askOwnedStdin
 	var historyFailure <-chan struct{}
 	var fixedInput []byte
 	if hasCapture {
@@ -455,11 +478,13 @@ func askOwnedChildWithHandshake(ctx context.Context, executable string, onReady 
 			if err != nil { result.Capture.protocolReason = "history_protocol_plan_invalid"; return }
 			defer history.Close()
 			historyFailure = history.failed
-			strictCollector.historyObservation = new(unslopHistoryCollectionObservation)
-			defer func(){ publishUnslopHistoryCollection(&result, strictCollector.historyObservation) }()
 		}
 	}
 	if historyRequested && !hasCapture { return }
+	if history != nil || producer != nil {
+		strictCollector.observation = new(askStrictJobObservation)
+		defer func() { strictCollector.observation.publish(&result, history != nil) }()
+	}
 	kernel := syscall.NewLazyDLL("kernel32.dll")
 	job, _, _ := kernel.NewProc("CreateJobObjectW").Call(0, 0)
 	if job == 0 {
@@ -512,19 +537,19 @@ func askOwnedChildWithHandshake(ctx context.Context, executable string, onReady 
 	resultOut,resultErr := newAskResultStream(),newAskResultStream()
 	completeResult, _ := ctx.Value(askResultCompleteKey{}).(bool)
 	compilerMode, _ := ctx.Value(compilerDiagnosticContext{}).(bool)
-	compilerMode = compilerMode && onReady == nil
+	compilerMode = compilerMode && onReady == nil && producer == nil
 	if hasCapture {
 		if history != nil {
 			var pipeErr error
-			historyStdin,pipeErr=prepareUnslopHistoryStdin(ctx,history)
+			ownedStdin,pipeErr=prepareUnslopHistoryStdin(ctx,history)
 			if pipeErr!=nil {result.Capture.protocolReason="history_protocol_stdin_unavailable";return}
 			defer func(){
-				_ = historyStdin.Close()
-				result.Capture.historyStdin=historyStdin.facts()
+				_ = ownedStdin.Close()
+				result.Capture.historyStdin=ownedStdin.facts()
 				stdin:=result.Capture.historyStdin
 				if stdin.CloseFailed||stdin.CloseAttempted&&!stdin.CloseCompleted||stdin.ReaderCloseFailed||stdin.CopyStarted&&(!stdin.CopyFinished||stdin.CopyFailed) {result.Capture.protocolIOFailed=true;result.Capture.Complete=false}
 			}()
-			cmd.Stdin=historyStdin.reader.file
+			cmd.Stdin=ownedStdin.reader.file
 		} else { cmd.Stdin = bytes.NewReader(fixedInput) }
 	}
 	var compilerOut, compilerErr *compilerCapture
@@ -546,9 +571,32 @@ func askOwnedChildWithHandshake(ctx context.Context, executable string, onReady 
 		cmd.Stderr = captureErr
 	}
 	var ready *askReadyCapture
+	var readyPackets <-chan []byte
 	var input io.WriteCloser
-	if onReady != nil {
+	if producer != nil {
+		var err error
+		ownedStdin, err = newAskOwnedStdin(producer)
+		if err != nil {
+			return
+		}
+		defer ownedStdin.Close()
+		ready = &askReadyCapture{askGitOutput: askGitOutput{limit: askProducerOutputLimit}, ready: make(chan []byte, 1), producer: producer}
+		readyPackets = ready.ready
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = ownedStdin.reader.file, ready, resultErr
+		defer func() {
+			clear(ready.first)
+			clear(ready.Bytes())
+			for _, queue := range []<-chan []byte{ready.ready, producer.ready} {
+				select {
+				case payload := <-queue:
+					clear(payload)
+				default:
+				}
+			}
+		}()
+	} else if onReady != nil {
 		ready = &askReadyCapture{askGitOutput: askGitOutput{limit: 65536}, ready: make(chan []byte, 1)}
+		readyPackets = ready.ready
 		cmd.Stdout = ready
 		var pipeError error
 		input, pipeError = cmd.StdinPipe()
@@ -557,12 +605,12 @@ func askOwnedChildWithHandshake(ctx context.Context, executable string, onReady 
 		}
 		defer input.Close()
 	}
-	if completeResult && !compilerMode && !hasCapture && onReady == nil { cmd.Stdout,cmd.Stderr=resultOut,resultErr }
+	if completeResult && !compilerMode && !hasCapture && ready == nil { cmd.Stdout,cmd.Stderr=resultOut,resultErr }
 	if cmd.Start() != nil {
 		return
 	}
 	result.Started = true
-	if historyStdin!=nil {historyStdin.start()}
+	if history != nil {ownedStdin.start()}
 	access := uint32(0x0100 | 0x0001 | 0x0800)
 	if strict { access |= syscall.SYNCHRONIZE | 0x1000 }
 	if hasCapture {
@@ -606,6 +654,13 @@ func askOwnedChildWithHandshake(ctx context.Context, executable string, onReady 
 				if assigned { result.Capture.NativeProcess = &askNativeProcess{PID: uint32(cmd.Process.Pid), Creation: creation} }
 			}
 		}
+		if assigned && producer != nil {
+			if ctx.Err() != nil {
+				assigned = false
+			} else {
+				producer.root = askNativeProcess{PID: strictCollector.root, Creation: strictCollector.members[strictCollector.root].created}
+			}
+		}
 		if assigned {
 			code, _, _ := syscall.NewLazyDLL("ntdll.dll").NewProc("NtResumeProcess").Call(uintptr(process))
 			if code != 0 {
@@ -632,6 +687,9 @@ func askOwnedChildWithHandshake(ctx context.Context, executable string, onReady 
 	result.Assigned = assigned
 	permitWrite.Close()
 	permitRead.Close()
+	if producer != nil && assigned {
+		ownedStdin.start()
+	}
 	waited := make(chan error, 1)
 	go func() { waited <- cmd.Wait() }()
 	// Pin members observed while the root is alive. Job accounting can reach
@@ -681,12 +739,16 @@ loop:
 		case <-historyFailure:
 			historyFailure = nil
 			_ = cmd.Process.Kill()
-		case payload := <-func() <-chan []byte {
-			if ready != nil {
-				return ready.ready
+		case payload := <-readyPackets:
+			if producer != nil {
+				if !assigned || strictCollector.unknown {
+					clear(payload)
+					_ = producer.Close()
+				} else {
+					producer.ready <- payload
+				}
+				continue
 			}
-			return nil
-		}():
 			accepted := onReady(payload)
 			clear(payload)
 			if accepted && ctx.Err() == nil {
@@ -701,7 +763,7 @@ loop:
 	result.TimedOut = ctx.Err() != nil
 	var exitError *exec.ExitError
 	result.WaitVerified = cmd.ProcessState != nil && (waitErr == nil || errors.As(waitErr, &exitError))
-	if history != nil {
+	if history != nil || producer != nil {
 		// ProcessState records the root wait even when a protocol copier failed.
 		// Protocol/EOF/cancel remain separate required success conditions.
 		result.WaitVerified = cmd.ProcessState != nil && cmd.ProcessState.Exited() && cmd.ProcessState.Pid() == int(strictCollector.root)
@@ -746,13 +808,22 @@ loop:
 	}
 	if hasCapture {
 		if history != nil {
-			result.Capture.historyStdin = historyStdin.finish()
+			result.Capture.historyStdin = ownedStdin.finish()
 			result.Capture.protocolReason = history.resultReason()
 			result.Capture.protocolWritesComplete = history.writesComplete()
 			result.Capture.protocolWriteFailed = history.writeDidFail()
 			result.Capture.protocolIOFailed = unslopHistoryIOFailed(waitErr, result.Capture.protocolWriteFailed, captured.eof, captureErr.eof, result.Capture.historyStdin)
 		}
 		result.Capture.Complete = assigned && result.WaitVerified && result.Reaped && !result.TimedOut && ctx.Err() == nil && !captured.overflow && captured.eof && captureErr.eof && (history == nil || result.Capture.protocolReason == "history_protocol_complete" && result.Capture.protocolWritesComplete && !result.Capture.protocolIOFailed)
+	}
+	if producer != nil {
+		// An exited child cannot consume a future ACK. Wake an unstarted exchange.
+		_ = producer.Close()
+		stdin := ownedStdin.finish()
+		result.TimedOut = ctx.Err() != nil
+		result.ResultStdoutComplete, result.ResultStderrComplete = ready.eof, resultErr.complete()
+		producer.finalReceived = waitErr == nil && stdin.complete() && ownedStdin.Close() == nil &&
+			result.ResultStdoutComplete && result.ResultStderrComplete && producer.finalMatches(ready.Bytes())
 	}
 	if compilerMode && assigned && result.WaitVerified && result.Reaped && !result.TimedOut && result.Exit != 0 {
 		result.Diagnostic = compilerCause(compilerOut.data[:compilerOut.n], compilerErr.data[:compilerErr.n], compilerOut.truncated || compilerErr.truncated)
@@ -763,7 +834,7 @@ loop:
 			result.Raw=append([]byte(nil),resultOut.output.Bytes()...)
 		}
 	}
-	if !compilerMode && !hasCapture && (!completeResult||ready!=nil) && assigned && result.WaitVerified && result.Reaped && !result.TimedOut && (waitErr == nil || result.Exit == 1) && errOut.Len() == 0 {
+	if producer == nil && !compilerMode && !hasCapture && (!completeResult||ready!=nil) && assigned && result.WaitVerified && result.Reaped && !result.TimedOut && (waitErr == nil || result.Exit == 1) && errOut.Len() == 0 {
 		if ready != nil {
 			out.Buffer = ready.Buffer
 			if out.Len() == 0 && result.Exit != 0 {

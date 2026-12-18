@@ -252,6 +252,9 @@ type unslopBuildInvocation struct {
 	Started, Assigned, WaitVerified, Reaped, TimedOut bool
 	Exit                                              int
 	CargoJSON                                         []byte
+
+	// The same worker's root is bound by the retained session before ACK.
+	ProducerRoot askNativeProcess
 }
 
 type unslopProcessIdentity struct {
@@ -265,7 +268,13 @@ type unslopProducerSession interface {
 	After(context.Context) (unslopCapturedInputs, error)
 	WithArtifact(func([]byte, softwareIdentity) bool) bool
 	Acknowledge(context.Context) error
+	AwaitCompletion(context.Context) (unslopProducerCompletion, error)
 	Close() error
+}
+
+type unslopProducerCompletion struct {
+	ACKReceived bool
+	Child       askChildResult
 }
 
 type unslopCaptureReceipt struct {
@@ -289,16 +298,35 @@ type unslopCaptureAccess struct {
 }
 
 type unslopPendingCapture interface {
+	Seal(unslopCaptureReceipt) error
 	Commit(context.Context) error
+	Published() bool
 	Abort() error
+	Close() error
+}
+
+// These facts supplement the existing reason without exposing resource details.
+type unslopCaptureCleanupFacts struct {
+	BeginCleanupAttempted       int  `json:"begin_cleanup_attempted"`
+	BeginCleanupUnconfirmed     int  `json:"begin_cleanup_unconfirmed"`
+	BeginCleanupFailed          bool `json:"begin_cleanup_failed"`
+	PrelaunchCleanupAttempted   int  `json:"prelaunch_cleanup_attempted,omitempty"`
+	PrelaunchCleanupUnconfirmed int  `json:"prelaunch_cleanup_unconfirmed,omitempty"`
+	PrelaunchCleanupFailed      bool `json:"prelaunch_cleanup_failed,omitempty"`
+	PendingAbortFailed          bool `json:"pending_abort_failed"`
+	PendingCloseFailed          bool `json:"pending_close_failed"`
+	InputCloseFailed            bool `json:"input_close_failed"`
 }
 
 type unslopCaptureResult struct {
-	Qualified         bool                  `json:"qualified"`
-	Reason            string                `json:"reason"`
-	Receipt           *unslopCaptureReceipt `json:"receipt,omitempty"`
-	DataAccessGranted bool                  `json:"data_access_granted"`
-	UpdatePerformed   bool                  `json:"update_performed"`
+	Qualified         bool                      `json:"qualified"`
+	Reason            string                    `json:"reason"`
+	Receipt           *unslopCaptureReceipt     `json:"receipt,omitempty"`
+	DataAccessGranted bool                      `json:"data_access_granted"`
+	UpdatePerformed   bool                      `json:"update_performed"`
+	ReceiptPublished  bool                      `json:"receipt_published"`
+	Cancelled         bool                      `json:"cancelled,omitempty"`
+	Cleanup           unslopCaptureCleanupFacts `json:"cleanup,omitzero"`
 }
 
 func unslopCaptureCommand() []string {
@@ -307,62 +335,108 @@ func unslopCaptureCommand() []string {
 }
 
 func captureUnslopRelease(ctx context.Context, access unslopCaptureAccess) (result unslopCaptureResult) {
-	result.Reason = "missing_producer_provenance"
-	if ctx.Err() != nil {
+	observeCancellation := func(err error) bool {
+		result.Cancelled = result.Cancelled || ctx.Err() != nil ||
+			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+		return result.Cancelled
+	}
+	defer observeCancellation(nil)
+	markCancelled := func(err error) bool {
+		if !observeCancellation(err) {
+			return false
+		}
 		result.Reason = "unslop_cancelled"
+		return true
+	}
+	result.Reason = "missing_producer_provenance"
+	if markCancelled(nil) {
 		return
 	}
 	if access.begin == nil || access.stage == nil {
 		return
 	}
 	session, err := access.begin(ctx)
-	if err != nil || session == nil {
-		return
-	}
+	beginCleanup := softwareCleanupFacts(err)
+	result.Cleanup.BeginCleanupAttempted = beginCleanup.Attempted
+	result.Cleanup.BeginCleanupUnconfirmed = beginCleanup.Failed
+	result.Cleanup.BeginCleanupFailed = beginCleanup.Failed > 0 || errors.Is(err, errSoftwareCleanupUnconfirmed)
 	closed := false
+	closeInputs := func() bool {
+		closed = true
+		if session.Close() == nil {
+			return true
+		}
+		result.Cleanup.InputCloseFailed = true
+		result.Qualified = false
+		result.Receipt = nil
+		result.Reason = "capture_cleanup_failed_preserved"
+		return false
+	}
 	defer func() {
-		if !closed && session.Close() != nil {
-			result.Qualified = false
-			result.Receipt = nil
-			result.Reason = "capture_cleanup_failed_preserved"
+		if session != nil && !closed {
+			closeInputs()
 		}
 	}()
-	before := session.Before()
-	manifest, valid := unslopCapturedManifest(before)
-	if !valid {
-		result.Reason = "capture_inputs_unqualified_before_build"
+	if markCancelled(err) || err != nil || session == nil {
 		return
 	}
-	if ctx.Err() != nil {
-		result.Reason = "unslop_cancelled"
+	before := session.Before()
+	manifest, valid := unslopCapturedManifest(before)
+	if markCancelled(nil) {
+		return
+	}
+	if !valid {
+		result.Reason = "capture_inputs_unqualified_before_build"
 		return
 	}
 	built, err := session.Build(ctx)
 	defer clear(built.CargoJSON)
 	defer clear(built.CargoStream)
+	if markCancelled(err) {
+		return
+	}
 	command, _ := json.Marshal(unslopCaptureCommand())
-	processBound := built.NativeProcess != nil && built.NativeProcess.PID != 0 && built.NativeProcess.Created != 0
-	if err != nil || ctx.Err() != nil || !processBound || built.ToolCallID != nil || !unslopHex(built.CargoJSONSHA, 64) || !unslopHex(built.CargoStreamSHA, 64) || built.CommandSHA != digest(command) || !built.Started || !built.Assigned || !built.WaitVerified || !built.Reaped || built.TimedOut || built.Exit != 0 {
+	processBound := built.NativeProcess != nil && built.NativeProcess.PID != 0 && built.NativeProcess.Created != 0 &&
+		built.ProducerRoot.PID != 0 && built.ProducerRoot.Creation != 0
+	if err != nil || !processBound || built.ToolCallID != nil || !unslopHex(built.CargoJSONSHA, 64) || !unslopHex(built.CargoStreamSHA, 64) || built.CommandSHA != digest(command) || !built.Started || !built.Assigned || !built.WaitVerified || !built.Reaped || built.TimedOut || built.Exit != 0 {
 		result.Reason = "capture_producer_failed_or_uncollected"
 		return
 	}
 	projection, projected := unslopCargoProjection(built.CargoStream)
 	defer clear(projection)
-	if digest(built.CargoJSON) != built.CargoJSONSHA || digest(built.CargoStream) != built.CargoStreamSHA || !projected || !bytes.Equal(projection, built.CargoJSON) {
+	cargoEvidenceMatches := projected && digest(built.CargoJSON) == built.CargoJSONSHA &&
+		digest(built.CargoStream) == built.CargoStreamSHA && bytes.Equal(projection, built.CargoJSON)
+	if markCancelled(nil) {
+		return
+	}
+	if !cargoEvidenceMatches {
 		result.Reason = "capture_cargo_evidence_unqualified"
 		return
 	}
 	after, err := session.After(ctx)
 	afterManifest, valid := unslopCapturedManifest(after)
-	if err != nil || !valid || manifest != afterManifest || ctx.Err() != nil {
+	if markCancelled(err) {
+		return
+	}
+	if err != nil || !valid || manifest != afterManifest {
 		result.Reason = "capture_inputs_changed_after_build"
 		return
 	}
 	var pending unslopPendingCapture
-	committed := false
 	defer func() {
-		if pending != nil && !committed && pending.Abort() != nil {
+		if pending == nil {
+			return
+		}
+		result.ReceiptPublished = pending.Published()
+		if !result.ReceiptPublished && pending.Abort() != nil {
+			result.Cleanup.PendingAbortFailed = true
 			result.Reason = "capture_pending_preserved"
+		}
+		if pending.Close() != nil {
+			result.Cleanup.PendingCloseFailed = true
+			result.Qualified = false
+			result.Receipt = nil
+			result.Reason = "capture_export_close_failed"
 		}
 	}()
 	var receipt unslopCaptureReceipt
@@ -373,40 +447,71 @@ func captureUnslopRelease(ctx context.Context, access unslopCaptureAccess) (resu
 		if callbacks != 1 || ctx.Err() != nil || len(raw) == 0 || len(raw) > 32<<20 || !unslopCompleteIdentity(id) {
 			return false
 		}
-		if session.Acknowledge(ctx) != nil || ctx.Err() != nil {
-			result.Reason = "capture_ack_failed"
-			return false
-		}
 		process := *built.NativeProcess
-		receipt = unslopCaptureReceipt{Domain: unslopCaptureDomain, Source: unslopCaptureSource, InstalledTarget: unslopInstalledPath, Namespace: unslopCaptureRoot, InputManifestSHA: manifest, CandidateSHA: digest(raw), CargoJSONSHA: built.CargoJSONSHA, ToolCallID: built.ToolCallID, NativeProcess: &process, CommandSHA: built.CommandSHA, CandidateIdentity: id, Bytes: len(raw), CompleteCompiledInputs: true, ProducerAcknowledged: true, ProducerReaped: true}
+		receipt = unslopCaptureReceipt{Domain: unslopCaptureDomain, Source: unslopCaptureSource, InstalledTarget: unslopInstalledPath, Namespace: unslopCaptureRoot, InputManifestSHA: manifest, CandidateSHA: digest(raw), CargoJSONSHA: built.CargoJSONSHA, ToolCallID: built.ToolCallID, NativeProcess: &process, CommandSHA: built.CommandSHA, CandidateIdentity: id, Bytes: len(raw), CompleteCompiledInputs: true}
 		receipt.CargoStreamSHA = built.CargoStreamSHA
 		var e error
 		pending, e = access.stage(ctx, receipt, raw)
+		if markCancelled(e) {
+			return false
+		}
 		if e != nil || pending == nil {
 			result.Reason = "capture_pending_failed_preserved"
 			return false
 		}
+		e = session.Acknowledge(ctx)
+		if markCancelled(e) {
+			return false
+		}
+		if e != nil {
+			result.Reason = "capture_ack_failed"
+			return false
+		}
+		completed, err := session.AwaitCompletion(ctx)
+		if markCancelled(err) {
+			return false
+		}
+		child := completed.Child
+		if err != nil || !completed.ACKReceived ||
+			!askStrictJobResultComplete(child, built.ProducerRoot) ||
+			!child.ResultStdoutComplete || !child.ResultStderrComplete {
+			result.Reason = "capture_producer_ack_or_exit_unverified"
+			return false
+		}
+		receipt.ProducerAcknowledged = true
+		receipt.ProducerReaped = true
 		return true
 	})
-	if !pinned || callbacks != 1 || pending == nil || ctx.Err() != nil {
+	if markCancelled(nil) || !pinned || callbacks != 1 || pending == nil {
 		return
 	}
-	closed = true
-	if session.Close() != nil {
-		result.Reason = "capture_cleanup_failed_preserved"
+	if !closeInputs() {
 		return
 	}
-	if ctx.Err() != nil {
-		result.Reason = "unslop_cancelled"
+	if markCancelled(nil) {
+		return
+	}
+	err = pending.Seal(receipt)
+	if markCancelled(err) {
+		return
+	}
+	if err != nil {
+		result.Reason = "capture_receipt_seal_failed_preserved"
 		return
 	}
 	// Commit rechecks the held export and publishes only after successful ACK,
 	// producer collection, original-input comparison, and snapshot cleanup.
-	if pending.Commit(ctx) != nil {
+	err = pending.Commit(ctx)
+	published := pending.Published()
+	// Preserve the publication outcome if Commit reached it before cancellation.
+	if observeCancellation(err) && !published {
+		result.Reason = "unslop_cancelled"
+		return
+	}
+	if err != nil || !published {
 		result.Reason = "capture_receipt_failed_preserved"
 		return
 	}
-	committed = true
 	result.Qualified = true
 	result.Reason = "captured_release_receipt_published"
 	result.Receipt = &receipt
@@ -445,6 +550,10 @@ func unslopCapturedManifest(inputs unslopCapturedInputs) (string, bool) {
 			}
 			if g.kind == "source" {
 				if expectedSources[p] == "" || expectedSources[p] != f.Blob {
+					return "", false
+				}
+				// The vendor snapshot must use the lock recorded among the held sources.
+				if p == "Cargo.lock" && f.SHA != inputs.LockSHA {
 					return "", false
 				}
 			} else if g.kind == "dependency" {

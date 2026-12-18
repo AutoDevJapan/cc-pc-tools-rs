@@ -18,29 +18,69 @@ type unslopTestProvider struct {
 }
 
 type unslopSyntheticCapture struct {
-	before, after               unslopCapturedInputs
-	build                       unslopBuildInvocation
-	raw                         []byte
-	id                          softwareIdentity
-	fault                       string
-	builds, artifactReads, acks int
-	closed                      bool
-	cancelBefore                func()
+	before, after                       unslopCapturedInputs
+	build                               unslopBuildInvocation
+	completion                          unslopProducerCompletion
+	raw                                 []byte
+	id                                  softwareIdentity
+	fault                               string
+	builds, artifactReads, acks, waits  int
+	closed, artifactHeld                bool
+	closeCalls                          int
+	cancelBefore                        func()
+	afterAck, afterCompletion, afterPin func()
 }
 
 type syntheticUnslopPending struct {
-	commits, aborts int
-	fault           string
+	seals, commits, aborts, closes int
+	fault                          string
+	published                      bool
+	afterSeal, afterPublication    func()
+}
+
+func (p *syntheticUnslopPending) Seal(receipt unslopCaptureReceipt) error {
+	p.seals++
+	if p.fault == "seal_failed" || !receipt.ProducerAcknowledged || !receipt.ProducerReaped {
+		return errors.New("synthetic receipt could not be sealed")
+	}
+	if p.afterSeal != nil {
+		p.afterSeal()
+	}
+	return nil
 }
 
 func (p *syntheticUnslopPending) Commit(context.Context) error {
 	p.commits++
-	if p.fault == "commit_failed" {
+	if p.fault == "commit_failed" || p.seals != 1 {
 		return errors.New("synthetic commit failed")
+	}
+	p.published = p.fault != "commit_without_publication"
+	if p.published && p.afterPublication != nil {
+		p.afterPublication()
+	}
+	if p.fault == "published_commit_error" {
+		return errors.New("synthetic error after publication")
 	}
 	return nil
 }
-func (p *syntheticUnslopPending) Abort() error { p.aborts++; return nil }
+
+func (p *syntheticUnslopPending) Abort() error {
+	p.aborts++
+	if p.fault == "abort_failed" {
+		return errors.New("synthetic abort failed")
+	}
+	return nil
+}
+
+func (p *syntheticUnslopPending) Published() bool { return p.published }
+
+func (p *syntheticUnslopPending) Close() error {
+	p.closes++
+	if p.fault == "export_close_failed" {
+		return errors.New("synthetic export close failed")
+	}
+	return nil
+}
 
 func (s *unslopSyntheticCapture) Before() unslopCapturedInputs {
 	if s.cancelBefore != nil {
@@ -60,20 +100,42 @@ func (s *unslopSyntheticCapture) WithArtifact(use func([]byte, softwareIdentity)
 	if s.fault == "pin_skipped_callback" {
 		return true
 	}
+	s.artifactHeld = true
+	defer func() { s.artifactHeld = false }()
 	accepted := use(s.raw, s.id)
 	if s.fault == "pin_repeated_callback" {
 		return use(s.raw, s.id)
 	}
-	return accepted && s.fault != "pin_final_failed"
+	pinned := accepted && s.fault != "pin_final_failed"
+	if pinned && s.afterPin != nil {
+		s.afterPin()
+	}
+	return pinned
 }
 func (s *unslopSyntheticCapture) Acknowledge(context.Context) error {
 	s.acks++
-	if s.fault == "ack_failed" {
+	if !s.artifactHeld || s.fault == "ack_failed" {
 		return errors.New("synthetic ack failed")
+	}
+	if s.afterAck != nil {
+		s.afterAck()
 	}
 	return nil
 }
+
+func (s *unslopSyntheticCapture) AwaitCompletion(context.Context) (unslopProducerCompletion, error) {
+	s.waits++
+	if !s.artifactHeld || s.acks != 1 {
+		return unslopProducerCompletion{}, errors.New("worker completion requested without a held artifact and ACK")
+	}
+	if s.afterCompletion != nil {
+		s.afterCompletion()
+	}
+	return s.completion, nil
+}
+
 func (s *unslopSyntheticCapture) Close() error {
+	s.closeCalls++
 	s.closed = true
 	if s.fault == "close_failed" {
 		return errors.New("synthetic cleanup failed")
@@ -94,7 +156,7 @@ func syntheticUnslopCapture() *unslopSyntheticCapture {
 		sources = append(sources, input(path, true))
 	}
 	sort.Slice(sources, func(i, j int) bool { return sources[i].Path < sources[j].Path })
-	before := unslopCapturedInputs{Source: unslopCaptureSource, Merge: unslopCaptureSource, Tree: unslopCaptureTree, Namespace: unslopCaptureRoot, NamespaceIdentity: softwareIdentity{"v", "synthetic-new-directory", "created"}, ConfigurationSHA: digest([]byte("synthetic-config")), ToolchainSHA: digest([]byte("synthetic-toolchain")), LockSHA: digest([]byte("synthetic-lock")), Sources: sources, Dependencies: []unslopCapturedInput{input("vendor/example-1.0.0/src/lib.rs", false)}, Configuration: []unslopCapturedInput{input("cargo-home/config.toml", false)}}
+	before := unslopCapturedInputs{Source: unslopCaptureSource, Merge: unslopCaptureSource, Tree: unslopCaptureTree, Namespace: unslopCaptureRoot, NamespaceIdentity: softwareIdentity{"v", "synthetic-new-directory", "created"}, ConfigurationSHA: digest([]byte("synthetic-config")), ToolchainSHA: digest([]byte("synthetic-toolchain")), LockSHA: input("Cargo.lock", true).SHA, Sources: sources, Dependencies: []unslopCapturedInput{input("vendor/example-1.0.0/src/lib.rs", false)}, Configuration: []unslopCapturedInput{input("cargo-home/config.toml", false)}}
 	encoded, _ := json.Marshal(before)
 	var after unslopCapturedInputs
 	_ = json.Unmarshal(encoded, &after)
@@ -102,11 +164,33 @@ func syntheticUnslopCapture() *unslopSyntheticCapture {
 	output := map[string]any{"reason": "compiler-artifact", "target": map[string]any{"name": "godd-unslop", "kind": []string{"bin"}}, "executable": unslopCaptureOutput, "fresh": false}
 	b, _ := json.Marshal(output)
 	b = append(b, []byte("\n{\"reason\":\"build-finished\",\"success\":true}\n")...)
-	return &unslopSyntheticCapture{before: before, after: after, raw: []byte("synthetic new exe"), id: softwareIdentity{"v", "new exe", "created"}, build: unslopBuildInvocation{NativeProcess: &unslopProcessIdentity{PID: 1, Created: 1}, CommandSHA: digest(cmd), CargoJSONSHA: digest(b), CargoStreamSHA: digest(b), CargoStream: append([]byte(nil), b...), Started: true, Assigned: true, WaitVerified: true, Reaped: true, Exit: 0, CargoJSON: b}}
+	// The producer worker and its compiler are separate held processes.
+	worker := askNativeProcess{PID: 2, Creation: 3}
+	return &unslopSyntheticCapture{
+		before: before,
+		after:  after,
+		raw:    []byte("synthetic new exe"),
+		id:     softwareIdentity{"v", "new exe", "created"},
+		build: unslopBuildInvocation{
+			NativeProcess: &unslopProcessIdentity{PID: 1, Created: 1}, ProducerRoot: worker,
+			CommandSHA: digest(cmd), CargoJSONSHA: digest(b), CargoStreamSHA: digest(b),
+			CargoStream: append([]byte(nil), b...), CargoJSON: b,
+			Started: true, Assigned: true, WaitVerified: true, Reaped: true,
+		},
+		completion: unslopProducerCompletion{
+			ACKReceived: true,
+			Child: askChildResult{
+				Started: true, Assigned: true, WaitVerified: true, Reaped: true,
+				ResultStdoutComplete: true, ResultStderrComplete: true,
+				CollectionObserved: 2, CollectionTotal: 2, CollectionSignalled: 2, CollectionTotalKnown: true,
+				CollectionRootPID: worker.PID, CollectionRootCreation: worker.Creation,
+			},
+		},
+	}
 }
 
 func TestUnslopCaptureRequiresBeforeAfterCargoAndController(t *testing.T) {
-	for _, fault := range []string{"normal", "missing_provider", "source_missing_before", "config_missing_before", "dependency_missing_before", "embedded_guide_missing", "input_added_after", "input_identity_changed", "wrong_command", "missing_call_id", "failed_child", "uncollected_child", "missing_cargo_json", "cargo_hash_mismatch", "stream_missing", "stream_digest_invalid", "stream_changed", "cargo_failed", "cargo_fresh", "cargo_wrong_output", "cargo_duplicate_output", "cancelled", "cancelled_in_before", "ack_failed", "pin_final_failed", "pin_skipped_callback", "pin_repeated_callback", "publish_failed", "commit_failed", "close_failed"} {
+	for _, fault := range []string{"normal", "missing_provider", "source_missing_before", "config_missing_before", "dependency_missing_before", "embedded_guide_missing", "input_added_after", "input_identity_changed", "wrong_command", "missing_call_id", "missing_producer_root", "failed_child", "uncollected_child", "missing_cargo_json", "cargo_hash_mismatch", "stream_missing", "stream_digest_invalid", "stream_changed", "cargo_failed", "cargo_fresh", "cargo_wrong_output", "cargo_duplicate_output", "cancelled", "cancelled_in_before", "ack_failed", "pin_final_failed", "pin_skipped_callback", "pin_repeated_callback", "publish_failed", "seal_failed", "cancel_after_seal", "commit_failed", "commit_without_publication", "published_commit_error", "export_close_failed", "close_failed"} {
 		t.Run(fault, func(t *testing.T) {
 			s := syntheticUnslopCapture()
 			s.fault = fault
@@ -127,6 +211,8 @@ func TestUnslopCaptureRequiresBeforeAfterCargoAndController(t *testing.T) {
 				s.build.CommandSHA = strings.Repeat("0", 64)
 			case "missing_call_id":
 				s.build.NativeProcess = nil
+			case "missing_producer_root":
+				s.build.ProducerRoot = askNativeProcess{}
 			case "failed_child":
 				s.build.Exit = 1
 			case "uncollected_child":
@@ -165,10 +251,17 @@ func TestUnslopCaptureRequiresBeforeAfterCargoAndController(t *testing.T) {
 				s.cancelBefore = cancel
 			}
 			pubs := 0
-			pending := &syntheticUnslopPending{fault: fault}
+			pending := &syntheticUnslopPending{fault: fault, afterSeal: func() {
+				if !s.closed || s.waits != 1 {
+					t.Fatal("receipt sealed before worker collection and input cleanup")
+				}
+				if fault == "cancel_after_seal" {
+					cancel()
+				}
+			}}
 			a := unslopCaptureAccess{begin: func(context.Context) (unslopProducerSession, error) { return s, nil }, stage: func(_ context.Context, r unslopCaptureReceipt, b []byte) (unslopPendingCapture, error) {
 				pubs++
-				if len(b) != len(s.raw) || &b[0] != &s.raw[0] || r.CandidateSHA != digest(s.raw) || r.InstalledTarget != unslopInstalledPath || r.CandidateIdentity != s.id || !r.CompleteCompiledInputs || !r.ProducerReaped || !r.ProducerAcknowledged {
+				if len(b) != len(s.raw) || &b[0] != &s.raw[0] || r.CandidateSHA != digest(s.raw) || r.InstalledTarget != unslopInstalledPath || r.CandidateIdentity != s.id || !r.CompleteCompiledInputs || r.ProducerReaped || r.ProducerAcknowledged || s.acks != 0 || s.waits != 0 {
 					t.Fatal("publisher received unbound artifact")
 				}
 				if fault == "publish_failed" {
@@ -181,17 +274,37 @@ func TestUnslopCaptureRequiresBeforeAfterCargoAndController(t *testing.T) {
 			}
 			r := captureUnslopRelease(ctx, a)
 			if fault == "normal" {
-				if !r.Qualified || r.Receipt == nil || pubs != 1 || pending.commits != 1 || pending.aborts != 0 || s.builds != 1 || s.artifactReads != 1 || s.acks != 1 || !s.closed {
-					t.Fatal(r)
+				if !r.Qualified || r.Receipt == nil || !r.Receipt.ProducerAcknowledged || !r.Receipt.ProducerReaped ||
+					pubs != 1 || pending.seals != 1 || pending.commits != 1 ||
+					s.builds != 1 || s.artifactReads != 1 || s.acks != 1 || s.waits != 1 || !s.closed {
+					t.Fatal("complete capture did not publish once", r)
 				}
 			} else if r.Qualified || r.Receipt != nil {
 				t.Fatal("unproven capture accepted", r)
 			}
-			if fault != "normal" && fault != "commit_failed" && pending.commits != 0 {
-				t.Fatal("failed capture published final receipt")
+			wantPublished := fault == "normal" || fault == "published_commit_error" || fault == "export_close_failed"
+			if r.ReceiptPublished != wantPublished || pending.published != wantPublished {
+				t.Fatal("capture did not preserve actual publication status", r)
 			}
-			if pubs > 0 && fault != "normal" && pending.aborts != 1 {
-				t.Fatal("failed capture abandoned pending result")
+			wantCommit := wantPublished || fault == "commit_failed" || fault == "commit_without_publication"
+			if (pending.commits == 1) != wantCommit || pending.commits > 1 {
+				t.Fatal("capture made an unexpected commit attempt", fault, pending.commits)
+			}
+			if fault == "export_close_failed" && r.Reason != "capture_export_close_failed" {
+				t.Fatal("published export close failure was not distinguished", r)
+			}
+			wantAbort := 0
+			if pubs > 0 && !wantPublished {
+				wantAbort = 1
+			}
+			if pending.closes != pubs || pending.aborts != wantAbort {
+				t.Fatal("capture did not clean up the same pending export", fault, pending.closes, pending.aborts)
+			}
+			if (fault == "publish_failed" || fault == "ack_failed") && s.waits != 0 {
+				t.Fatal("failed staging or ACK reached worker completion")
+			}
+			if fault == "missing_producer_root" && (pubs != 0 || s.acks != 0 || s.waits != 0) {
+				t.Fatal("capture without a held worker root reached acknowledgement")
 			}
 			if fault == "source_missing_before" || fault == "config_missing_before" || fault == "dependency_missing_before" || fault == "embedded_guide_missing" || fault == "cancelled" || fault == "cancelled_in_before" || fault == "missing_provider" {
 				if s.builds != 0 || s.artifactReads != 0 || pubs != 0 {
@@ -200,6 +313,184 @@ func TestUnslopCaptureRequiresBeforeAfterCargoAndController(t *testing.T) {
 			}
 			if r.DataAccessGranted || r.UpdatePerformed {
 				t.Fatal("capture claimed installation")
+			}
+		})
+	}
+}
+
+func TestUnslopCaptureStagesBeforeAcknowledging(t *testing.T) {
+	session := syntheticUnslopCapture()
+	pending := &syntheticUnslopPending{}
+	access := unslopCaptureAccess{
+		begin: func(context.Context) (unslopProducerSession, error) { return session, nil },
+		stage: func(_ context.Context, receipt unslopCaptureReceipt, _ []byte) (unslopPendingCapture, error) {
+			if session.acks != 0 || receipt.ProducerAcknowledged || receipt.ProducerReaped {
+				t.Fatal("pending export must be held before ACK and worker collection")
+			}
+			return pending, nil
+		},
+	}
+	result := captureUnslopRelease(context.Background(), access)
+	if !result.Qualified || pending.commits != 1 {
+		t.Fatal("capture did not publish after successful completion", result)
+	}
+}
+
+func TestUnslopCaptureRequiresBoundProducerCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fault func(*unslopProducerCompletion)
+	}{
+		{"ack-not-received", func(c *unslopProducerCompletion) { c.ACKReceived = false }},
+		{"unreaped", func(c *unslopProducerCompletion) { c.Child.Reaped = false }},
+		{"unknown-total", func(c *unslopProducerCompletion) { c.Child.CollectionTotalKnown = false }},
+		{"unsignalled-member", func(c *unslopProducerCompletion) { c.Child.CollectionSignalled-- }},
+		{"different-root", func(c *unslopProducerCompletion) { c.Child.CollectionRootPID++ }},
+		{"different-generation", func(c *unslopProducerCompletion) { c.Child.CollectionRootCreation++ }},
+		{"incomplete-stdout", func(c *unslopProducerCompletion) { c.Child.ResultStdoutComplete = false }},
+		{"incomplete-stderr", func(c *unslopProducerCompletion) { c.Child.ResultStderrComplete = false }},
+		{"failed-worker", func(c *unslopProducerCompletion) { c.Child.Exit = 1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			session := syntheticUnslopCapture()
+			tc.fault(&session.completion)
+			pending := &syntheticUnslopPending{}
+			access := unslopCaptureAccess{
+				begin: func(context.Context) (unslopProducerSession, error) { return session, nil },
+				stage: func(context.Context, unslopCaptureReceipt, []byte) (unslopPendingCapture, error) {
+					return pending, nil
+				},
+			}
+			result := captureUnslopRelease(context.Background(), access)
+			if result.Qualified || result.ReceiptPublished || result.Receipt != nil ||
+				result.Reason != "capture_producer_ack_or_exit_unverified" {
+				t.Fatal("unverified worker was accepted", result)
+			}
+			if session.acks != 1 || session.waits != 1 || !session.closed ||
+				pending.seals != 0 || pending.commits != 0 || pending.aborts != 1 || pending.closes != 1 {
+				t.Fatal("unverified worker did not return through its pending cleanup path")
+			}
+		})
+	}
+}
+
+func TestUnslopCaptureDistinguishesArtifactCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name, cancelAt, fault, reason string
+		acks, waits                   int
+	}{
+		{name: "after-stage", cancelAt: "stage", reason: "unslop_cancelled"},
+		{name: "stage-error-with-cancel", cancelAt: "stage", fault: "stage", reason: "unslop_cancelled"},
+		{name: "during-ack", cancelAt: "ack", reason: "unslop_cancelled", acks: 1},
+		{name: "during-completion", cancelAt: "completion", reason: "unslop_cancelled", acks: 1, waits: 1},
+		{name: "after-pin", cancelAt: "pin", reason: "unslop_cancelled", acks: 1, waits: 1},
+		{name: "stage-failure", fault: "stage", reason: "capture_pending_failed_preserved"},
+		{name: "ack-failure", fault: "ack", reason: "capture_ack_failed", acks: 1},
+		{name: "completion-failure", fault: "completion", reason: "capture_producer_ack_or_exit_unverified", acks: 1, waits: 1},
+		{name: "pin-failure", fault: "pin", reason: "capture_artifact_unqualified", acks: 1, waits: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			session := syntheticUnslopCapture()
+			pending := &syntheticUnslopPending{}
+			switch tc.cancelAt {
+			case "ack":
+				session.afterAck = cancel
+			case "completion":
+				session.afterCompletion = cancel
+			case "pin":
+				session.afterPin = cancel
+			}
+			switch tc.fault {
+			case "ack":
+				session.fault = "ack_failed"
+			case "completion":
+				session.completion.ACKReceived = false
+			case "pin":
+				session.fault = "pin_final_failed"
+			}
+			stages := 0
+			access := unslopCaptureAccess{
+				begin: func(context.Context) (unslopProducerSession, error) { return session, nil },
+				stage: func(context.Context, unslopCaptureReceipt, []byte) (unslopPendingCapture, error) {
+					stages++
+					if !session.artifactHeld {
+						t.Fatal("pending export was staged outside the artifact hold")
+					}
+					if tc.cancelAt == "stage" {
+						cancel()
+					}
+					if tc.fault == "stage" {
+						return pending, errors.New("synthetic stage failure")
+					}
+					return pending, nil
+				},
+			}
+			result := captureUnslopRelease(ctx, access)
+			if (ctx.Err() != nil) != (tc.cancelAt != "") {
+				t.Fatalf("test did not reach %q cancellation boundary", tc.cancelAt)
+			}
+			if result.Qualified || result.ReceiptPublished || result.Receipt != nil ||
+				result.DataAccessGranted || result.UpdatePerformed || pending.published {
+				t.Fatalf("unfinished capture claimed publication: %+v", result)
+			}
+			if stages != 1 || session.acks != tc.acks || session.waits != tc.waits || session.closeCalls != 1 ||
+				pending.seals != 0 || pending.commits != 0 || pending.aborts != 1 || pending.closes != 1 {
+				t.Fatalf("stage=%d ack=%d wait=%d input-close=%d seal=%d commit=%d abort=%d export-close=%d",
+					stages, session.acks, session.waits, session.closeCalls, pending.seals, pending.commits, pending.aborts, pending.closes)
+			}
+			if result.Reason != tc.reason {
+				t.Fatalf("reason=%s, want %s; unpublished; original pending Abort/Close=1/1; input Close=1", result.Reason, tc.reason)
+			}
+		})
+	}
+}
+
+func TestUnslopCaptureCancellationPreservesCleanupAndPublication(t *testing.T) {
+	for _, tc := range []struct {
+		name, pendingFault, sessionFault, reason string
+		cancelOnPublication, qualified           bool
+	}{
+		{name: "abort-fails", pendingFault: "abort_failed", reason: "capture_pending_preserved"},
+		{name: "pending-close-fails", pendingFault: "export_close_failed", reason: "capture_export_close_failed"},
+		{name: "input-close-fails", sessionFault: "close_failed", reason: "capture_cleanup_failed_preserved"},
+		{name: "published", cancelOnPublication: true, qualified: true, reason: "captured_release_receipt_published"},
+		{name: "published-commit-error", cancelOnPublication: true, pendingFault: "published_commit_error", reason: "capture_receipt_failed_preserved"},
+		{name: "published-close-fails", cancelOnPublication: true, pendingFault: "export_close_failed", reason: "capture_export_close_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			session := syntheticUnslopCapture()
+			session.fault = tc.sessionFault
+			pending := &syntheticUnslopPending{fault: tc.pendingFault}
+			if tc.cancelOnPublication {
+				pending.afterPublication = cancel
+			}
+			access := unslopCaptureAccess{
+				begin: func(context.Context) (unslopProducerSession, error) { return session, nil },
+				stage: func(context.Context, unslopCaptureReceipt, []byte) (unslopPendingCapture, error) {
+					if !tc.cancelOnPublication {
+						cancel()
+					}
+					return pending, nil
+				},
+			}
+			result := captureUnslopRelease(ctx, access)
+			if ctx.Err() != context.Canceled || result.Reason != tc.reason ||
+				result.Qualified != tc.qualified || (result.Receipt != nil) != tc.qualified ||
+				result.ReceiptPublished != tc.cancelOnPublication || pending.published != tc.cancelOnPublication {
+				t.Fatalf("lost cancellation, cleanup, or publication outcome: %+v", result)
+			}
+			wantCommit, wantAbort := 0, 1
+			if tc.cancelOnPublication {
+				wantCommit, wantAbort = 1, 0
+			}
+			if pending.seals != wantCommit || pending.commits != wantCommit || pending.aborts != wantAbort ||
+				pending.closes != 1 || session.closeCalls != 1 {
+				t.Fatalf("wrong cleanup or publication count: seal=%d commit=%d abort=%d export-close=%d input-close=%d",
+					pending.seals, pending.commits, pending.aborts, pending.closes, session.closeCalls)
 			}
 		})
 	}

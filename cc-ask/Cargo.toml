@@ -16,6 +16,7 @@ cc-local-llm = { path = "../cc-local-llm" }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 serde = { version = "1", features = ["derive"] }
 regex = "1"
+pulldown-cmark = { version = "0.13.4", default-features = false }
 ureq = { version = "2", features = ["json"] }
 clap = { version = "4", features = ["derive"] }
 chrono = "0.4"

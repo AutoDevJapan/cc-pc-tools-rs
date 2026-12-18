@@ -22,6 +22,7 @@
 - question_fingerprint、question_body_sha256、bot_id、owner_id。
 - reply_message_id、reply_body_sha256、reply_timestamp、reply_edited_timestamp（未編集ならnull）。
 - body_sha256（通常入口の改行正規化後、送信側が先頭BOMを除いたUTF-8本文）。
+  先行する通常postが補正済みの場合は、そのpostで保存した補正後の本文を使う。
 
 全項目は必須で未知項目・重複キーを拒否する。照合JSONは私的な保存先に置く。
 `recovery-replies` は既存の `owner_replies` の形式を保ったまま、
@@ -79,6 +80,7 @@ Go CLIの非公開エラーは一般文言のままとし、生エラーやそ�
 
 通常postのIDは `normal-log-` に、UTF-8のコンパクトJSON配列
 `["normal-log-v1","既存の作業への報告",本文SHA,スレッド,false,[]]` のSHA256を続ける。
+本文SHAには送信に使う固定本文のSHAを用いる。
 送信側IDは `conversation-log-` に、通常IDのUTF-8バイト列のSHA256先頭32桁を続ける。
 JSONの符号化は既存Rust入口のものを使い、別実装でIDや元予約を作り直さない。
 照合JSON・確認モードはこのIDの計算へ追加しない。

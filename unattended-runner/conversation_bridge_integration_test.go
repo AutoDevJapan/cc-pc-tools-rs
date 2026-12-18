@@ -52,8 +52,8 @@ func TestClarificationRealRustBridgeCRLFRetryAndExistingGoReservation(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, seed := range []bool{false, true} {
-		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+	for _, fixture := range []string{"first", "reserved", "invalid_config"} {
+		t.Run(fixture, func(t *testing.T) {
 			// Keep the synthetic Windows path short enough for the existing
 			// content-addressed bridge filename (the normal request ID is long).
 			home, err := os.MkdirTemp("", "cc3259-")
@@ -67,13 +67,22 @@ func TestClarificationRealRustBridgeCRLFRetryAndExistingGoReservation(t *testing
 			})
 			command := exec.Command(rustTest, "--ignored", "--exact", "real_go_state_bridge_fixture", "--nocapture")
 			command.Env = append(os.Environ(), "CLARIFICATION_BRIDGE_FIXTURE_HOME="+home, "CLARIFICATION_GO_TEST_EXE="+self)
-			if seed {
+			switch fixture {
+			case "reserved":
 				command.Env = append(command.Env, "CLARIFICATION_SEED_FAILED_LOG=1")
+			case "invalid_config":
+				command.Env = append(command.Env, "CLARIFICATION_BAD_RUNNER_CONFIG=1")
 			}
 			hide(command)
 			result, err := command.CombinedOutput()
 			if err != nil {
 				t.Fatalf("Rust bridge / real Go retry failed: %v\n%s", err, result)
+			}
+			if fixture == "invalid_config" {
+				if _, err := os.Stat(filepath.Join(home, "conversation-questions.json")); !os.IsNotExist(err) {
+					t.Fatal("invalid configuration created a Go reservation")
+				}
+				return
 			}
 			var index conversationIndex
 			if readJSON(filepath.Join(home, "conversation-questions.json"), maxState, &index) != nil || len(index.Logs) != 1 {

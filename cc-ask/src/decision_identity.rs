@@ -6,6 +6,30 @@ use std::{collections::BTreeMap, time::Duration};
 /// A stable action, concrete resources and the exact permission/specification scope.
 /// Human wording (including option letters) belongs to the saved original question.
 pub fn normalize(ctx: &Context, value: &Value) -> Result<Value> {
+    if value.get("owner").is_some_and(|v| s(v) != ctx.owner()) {
+        return Err("decision owner differs from configured owner".into());
+    }
+    let mut fields = decision_fields(value)?;
+    fields.targets.sort_by_key(Value::to_string);
+    fields.targets.dedup();
+    Ok(crate::conversation_bridge::canonical(
+        &json!({"owner":ctx.owner(),"guild":ctx.cfg["guild_id"],"parent":ctx.cfg["task_channel_id"],
+        "todo_id":fields.todo,"decision":fields.action,"resources":fields.targets,"scope":fields.scope}),
+    ))
+}
+
+pub(crate) fn validate_syntax(value: &Value) -> Result<()> {
+    decision_fields(value).map(|_| ())
+}
+
+struct DecisionFields<'a> {
+    todo: u64,
+    action: &'a str,
+    targets: Vec<Value>,
+    scope: &'a serde_json::Map<String, Value>,
+}
+
+fn decision_fields(value: &Value) -> Result<DecisionFields<'_>> {
     let todo = n(&value["todo_id"]);
     let action = s(&value["decision"]).trim();
     let resources = value["resources"]
@@ -14,9 +38,6 @@ pub fn normalize(ctx: &Context, value: &Value) -> Result<Value> {
     let scope = value["scope"]
         .as_object()
         .ok_or("decision scope required")?;
-    if value.get("owner").is_some_and(|v| s(v) != ctx.owner()) {
-        return Err("decision owner differs from configured owner".into());
-    }
     if todo == 0 || action.is_empty() || resources.is_empty() || scope.is_empty() {
         return Err("判断には元ToDo、具体的な対象、判断の種類、権限範囲が必要です".into());
     }
@@ -49,25 +70,12 @@ pub fn normalize(ctx: &Context, value: &Value) -> Result<Value> {
         };
         targets.push(json!({"kind":kind,"id":id}));
     }
-    targets.sort_by_key(Value::to_string);
-    targets.dedup();
-    fn canonical(v: &Value) -> Value {
-        match v {
-            Value::Object(m) => Value::Object(
-                m.iter()
-                    .map(|(k, v)| (k.clone(), canonical(v)))
-                    .collect::<BTreeMap<_, _>>()
-                    .into_iter()
-                    .collect(),
-            ),
-            Value::Array(a) => Value::Array(a.iter().map(canonical).collect()),
-            _ => v.clone(),
-        }
-    }
-    Ok(canonical(
-        &json!({"owner":ctx.owner(),"guild":ctx.cfg["guild_id"],"parent":ctx.cfg["task_channel_id"],
-        "todo_id":todo,"decision":action,"resources":targets,"scope":scope}),
-    ))
+    Ok(DecisionFields {
+        todo,
+        action,
+        targets,
+        scope,
+    })
 }
 
 /// Result writers can carry the same identity without exposing internal metadata on Discord.

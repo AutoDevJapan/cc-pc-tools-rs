@@ -41,7 +41,18 @@ impl Fixture {
             decision,
         };
         f.mode(r#"{"domain":"discord-conversation-mode-v1","enabled":true}"#);
+        f.runner_home(&f.root.path().join("unattended"));
         f
+    }
+    fn runner_home(&self, home: &Path) {
+        let config = self.root.path().join("unattended/config.json");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(
+            config,
+            json!({"home":home,"project":"cc-pc-tools-rs","since":"2026-10-13T01:00:00Z"})
+                .to_string(),
+        )
+        .unwrap();
     }
     fn mode(&self, value: &str) {
         fs::write(self.root.path().join("conversation-mode.json"), value).unwrap();
@@ -71,6 +82,10 @@ impl Fixture {
 struct Fake {
     calls: Vec<(Vec<String>, u64)>,
     bodies: Vec<Vec<u8>>,
+    format_inputs: Vec<String>,
+    format_result: Option<Result<String>>,
+    config_rejected: bool,
+    config_checks: usize,
     attachments: Vec<Vec<u8>>,
     output: Option<Output>,
     error: bool,
@@ -283,11 +298,35 @@ fn normal_log_title_cannot_enable_check_mode() {
 }
 
 impl Effects for Fake {
+    fn format_outbound_body(&mut self, body: &str) -> Result<String> {
+        self.format_inputs.push(body.to_owned());
+        self.format_result
+            .clone()
+            .unwrap_or_else(|| Ok(body.to_owned()))
+    }
+
     fn http(&mut self, _: &str, _: &str, _: Option<&Value>, _: bool) -> Result<Value> {
         self.http_calls += 1;
         Err("bridge must not use HTTP".into())
     }
     fn run(&mut self, args: &[String], timeout: u64) -> Result<Output> {
+        if args.get(4).is_some_and(|value| value == "check-config") {
+            assert_eq!(timeout, 10);
+            self.config_checks += 1;
+            if self.config_rejected {
+                return Ok(Output {
+                    code: 1,
+                    stdout: "conversation unavailable\n".into(),
+                    ..Default::default()
+                });
+            }
+            let config: Value =
+                serde_json::from_slice(&fs::read(argument(args, "--config")).unwrap()).unwrap();
+            return Ok(Output {
+                stdout: json!({"domain": "discord-conversation-config-v1", "home": config["home"]}).to_string(),
+                ..Default::default()
+            });
+        }
         if args
             .first()
             .is_some_and(|arg| arg.ends_with("/scrub391.exe"))
@@ -373,8 +412,16 @@ impl Effects for Fake {
                 .trim_start_matches('\u{feff}')
                 .replace("\r\n", "\n")
                 .replace('\r', "\n");
+            let proof = fs::read(argument(args, "--clarification-file")).unwrap();
+            let body_hash = format!("{:x}", Sha256::digest(text.as_bytes()));
+            if let Some(expected) = serde_json::from_slice::<Value>(&proof)
+                .ok()
+                .and_then(|binding| binding["body_sha256"].as_str().map(str::to_owned))
+            {
+                assert_eq!(expected, body_hash);
+            }
             json!({"domain":"discord-conversation-v1","request_id":request,"check_only":true,"delivery":"not_sent","original_intent_retained":true,
-                "body_sha256":format!("{:x}",Sha256::digest(text.as_bytes())),"binding_sha256":format!("{:x}",Sha256::digest(fs::read(argument(args,"--clarification-file")).unwrap()))})
+                "body_sha256":body_hash,"binding_sha256":format!("{:x}",Sha256::digest(proof))})
         } else if args[4] == "ask" {
             json!({"request_id":request,"phase":"waiting","todo_id":2823,"thread_id":"600","progress_thread_id":"601","wait_requested":true})
         } else {
@@ -589,6 +636,449 @@ fn conversation_bridge_log_forwards_fixed_runner_arguments_and_immutable_body() 
     assert_eq!(fake.http_calls, 0);
     assert!(!result.to_string().contains("画面案を選んでください"));
     f.unchanged_legacy();
+}
+
+#[test]
+fn topic_log_formats_the_body_once_and_reuses_it_after_a_failed_send() {
+    let f = Fixture::new();
+    let source = "2.4.1版を確認しました。\n> 2.4.1版を確認して。\n`2.4.1版`";
+    let formatted = "バージョン2.4.1を確認しました。\n> 2.4.1版を確認して。\n`2.4.1版`";
+    fs::write(&f.body, source).unwrap();
+    let mut fake = Fake {
+        format_result: Some(Ok(formatted.into())),
+        error: true,
+        ..Fake::default()
+    };
+
+    assert!(bridge::try_log(
+        f.root.path(), &mut fake, "2.4.1版", "", Some(&f.body), false, &[]
+    ).is_err());
+    assert_eq!(fake.format_inputs, [source]);
+    assert_eq!(fake.bodies, [formatted.as_bytes()]);
+    assert_eq!(argument(&fake.calls[0].0, "--title"), "2.4.1版");
+    assert_eq!(fs::read_to_string(&f.body).unwrap(), source);
+
+    fake.error = false;
+    fake.format_result = Some(Err("updated formatter is unavailable".into()));
+    bridge::try_log(
+        f.root.path(), &mut fake, "2.4.1版", "", Some(&f.body), false, &[]
+    ).unwrap();
+    assert_eq!(fake.format_inputs, [source]);
+    assert_eq!(fake.bodies, [formatted.as_bytes(), formatted.as_bytes()]);
+    assert_eq!(fake.calls[0].0, fake.calls[1].0);
+    assert_eq!(fake.http_calls, 0);
+}
+
+#[test]
+fn topic_log_formatter_failure_prevents_sending() {
+    let f = Fixture::new();
+    let mut fake = Fake {
+        format_result: Some(Err("private formatter diagnostics".into())),
+        ..Fake::default()
+    };
+    let source = "2.4.1版を確認しました。";
+    let error = bridge::try_log(f.root.path(), &mut fake, "進捗", source, None, false, &[])
+        .unwrap_err();
+    assert!(!error.contains("private formatter diagnostics"));
+    assert_eq!(fake.format_inputs, [source]);
+    assert!(fake.calls.is_empty());
+    assert_eq!(fake.http_calls, 0);
+}
+
+#[test]
+fn topic_log_preserves_structured_and_purpose_bound_bodies() {
+    let samples = [
+        r#"{"message":"2.4.1版を確認してください。"}"#,
+        "受信した回答の全文です。\n<discord-owner-answer>\n2.4.1版を確認して。\n</discord-owner-answer>",
+        "説明です。\n<!-- cc-decision {\"version\":\"2.4.1版\"} -->",
+        "回答が必要：2.4.1版を選びますか？\na: 選ぶ\nb: 見送る",
+        "#!/bin/sh\nprintf '%s' '2.4.1版を確認してください。'",
+        "$ printf '%s' '2.4.1版'",
+    ];
+    let f = Fixture::new();
+    let mut fake = Fake::default();
+    for source in samples {
+        bridge::try_log(f.root.path(), &mut fake, "進捗", source, None, false, &[]).unwrap();
+    }
+    assert!(fake.format_inputs.is_empty());
+    assert_eq!(fake.bodies, samples.map(str::as_bytes));
+}
+
+#[test]
+fn topic_log_rejects_a_formatter_that_changes_notification_authority() {
+    let f = Fixture::new();
+    let mut fake = Fake {
+        format_result: Some(Ok("回答が必要：選びますか？\na: 選ぶ\nb: 見送る".into())),
+        ..Fake::default()
+    };
+    assert!(bridge::try_log(
+        f.root.path(), &mut fake, "進捗", "対応不要です。\n報告です。", None, false, &[]
+    ).is_err());
+    assert!(fake.calls.is_empty());
+}
+
+#[test]
+fn topic_log_retries_a_preexisting_unformatted_body() {
+    let f = Fixture::new();
+    let mut fake = Fake::default();
+    let source = "2.4.1版を確認しました。";
+    bridge::try_log(f.root.path(), &mut fake, "進捗", source, None, false, &[]).unwrap();
+    let body = Path::new(argument(&fake.calls[0].0, "--body-file"));
+    let formatted = body.with_file_name("formatted");
+    fs::remove_file(formatted.join("body.txt")).unwrap();
+    fs::remove_file(formatted.join("body.sha256")).unwrap();
+    fs::remove_dir(formatted).unwrap();
+    fake.format_inputs.clear();
+    fake.format_result = Some(Err("formatter unavailable".into()));
+    bridge::try_log(f.root.path(), &mut fake, "進捗", source, None, false, &[]).unwrap();
+    assert!(fake.format_inputs.is_empty());
+    assert_eq!(fake.bodies, [source.as_bytes(), source.as_bytes()]);
+    assert_eq!(fake.calls[0].0, fake.calls[1].0);
+}
+
+#[test]
+fn reports_with_a_link_or_acknowledgement_prefix_still_format() {
+    let f = Fixture::new();
+    let mut fake = Fake::default();
+    for prefix in [
+        "<https://example.invalid/2.4.1>",
+        "受け取りました。",
+        "~~~html\n<!-- cc-decision {\"todo_id\":42} -->\n<discord-owner-answer>\n~~~",
+        "````txt\n```\n<!-- cc-decision {\"todo_id\":42} -->\n````",
+    ] {
+        let source = format!("{prefix}\nこのアプリの2.4.1版を確認しました。");
+        let formatted = format!("{prefix}\nこのアプリのバージョン2.4.1を確認しました。");
+        fake.format_result = Some(Ok(formatted.clone()));
+        fs::write(&f.body, &source).unwrap();
+        bridge::try_post(f.root.path(), &mut fake, "600", &f.body, false, &[]).unwrap();
+        assert_eq!(fake.format_inputs.last(), Some(&source));
+        assert_eq!(fake.bodies.last().unwrap(), formatted.as_bytes());
+        bridge::try_log(f.root.path(), &mut fake, "進捗", &source, None, false, &[]).unwrap();
+        assert_eq!(fake.format_inputs.last(), Some(&source));
+        assert_eq!(fake.bodies.last().unwrap(), formatted.as_bytes());
+    }
+    assert_eq!(fake.calls.len(), 8);
+    assert_eq!(fake.http_calls, 0);
+}
+
+#[test]
+fn log_and_post_format_prose_with_literal_decision_markers() {
+    let f = Fixture::new();
+    let mut fake = Fake::default();
+    let examples = [
+        "記入例は `<!-- cc-decision {\"todo_id\":42} -->` です。",
+        "記入例は `<!-- cc-decision\n{\"todo_id\":42} -->` です。",
+        "> ```html\n> <!-- cc-decision {\"todo_id\":42} -->\n> ```",
+    ];
+    for example in examples {
+        let source = format!("このアプリの2.4.1版を確認しました。\n\n{example}");
+        let expected = format!("このアプリのバージョン2.4.1を確認しました。\n\n{example}");
+        fake.format_result = Some(Ok(expected.clone()));
+        fs::write(&f.body, &source).unwrap();
+        let inputs = fake.format_inputs.len();
+        let sends = fake.bodies.len();
+        bridge::try_log(f.root.path(), &mut fake, "進捗", &source, None, false, &[]).unwrap();
+        bridge::try_post(f.root.path(), &mut fake, "600", &f.body, false, &[]).unwrap();
+        assert_eq!(fake.format_inputs[inputs..], [source.as_str(); 2]);
+        assert_eq!(fake.bodies[sends..], [expected.as_bytes(); 2]);
+
+        let decision = format!("{source}\n\n<!-- cc-decision {{\"todo_id\":42}} -->");
+        fs::write(&f.body, &decision).unwrap();
+        bridge::try_log(f.root.path(), &mut fake, "進捗", &decision, None, false, &[]).unwrap();
+        bridge::try_post(f.root.path(), &mut fake, "600", &f.body, false, &[]).unwrap();
+        assert_eq!(fake.format_inputs.len(), inputs + 2);
+        assert_eq!(fake.bodies[sends + 2..], [decision.as_bytes(); 2]);
+    }
+    assert_eq!(fake.http_calls, 0);
+}
+
+#[test]
+fn invalid_runner_scope_leaves_the_first_valid_body_unreserved() {
+    let f = Fixture::new();
+    let source = "このアプリの2.4.1版を確認しました。";
+    let formatted = "このアプリのバージョン2.4.1を確認しました。";
+    fs::write(&f.body, source).unwrap();
+    let cfg = f.root.path().join("unattended/config.json");
+    let home = f.root.path().join("runner home");
+    let mut fake = Fake {
+        format_result: Some(Ok("無効な設定で固定してはいけない本文です。".into())),
+        config_rejected: true,
+        ..Fake::default()
+    };
+
+    let mut config = json!({"home": &home, "project": "cc-pc-tools-rs", "since": "2026-10-13T01:00:00Z", "notify_config": 123});
+    fs::write(&cfg, config.to_string()).unwrap();
+    assert!(
+        bridge::try_log(f.root.path(), &mut fake, "進捗", source, None, false, &[]).is_err()
+    );
+    assert!(bridge::try_post(f.root.path(), &mut fake, "600", &f.body, false, &[]).is_err());
+    assert!(bridge::try_ask(f.root.path(), &mut fake, &f.ask()).is_err());
+    assert_eq!(fake.config_checks, 3);
+    assert!(fake.format_inputs.is_empty());
+    assert!(fake.calls.is_empty());
+    assert!(!f.root.path().join("conversation-bridge").exists());
+
+    config["notify_config"] = json!("destination.json");
+    fs::write(&cfg, config.to_string()).unwrap();
+    fake.config_rejected = false;
+    fake.format_result = Some(Ok(formatted.into()));
+    bridge::try_log(f.root.path(), &mut fake, "進捗", source, None, false, &[]).unwrap();
+    bridge::try_post(f.root.path(), &mut fake, "600", &f.body, false, &[]).unwrap();
+    bridge::try_ask(f.root.path(), &mut fake, &f.ask()).unwrap();
+    assert_eq!(fake.config_checks, 6);
+    assert_eq!(fake.format_inputs, [source; 3]);
+    assert_eq!(fake.bodies, [formatted.as_bytes(); 3]);
+    assert_eq!(fake.http_calls, 0);
+}
+
+#[test]
+fn pending_go_body_is_reused_from_the_configured_home() {
+    let prior = Fixture::new();
+    let mut seed = Fake::default();
+    bridge::try_post(prior.root.path(), &mut seed, "600", &prior.body, false, &[]).unwrap();
+    bridge::try_ask(prior.root.path(), &mut seed, &prior.ask()).unwrap();
+    let post_id = argument(&seed.calls[0].0, "--request-id");
+    let ask_id = argument(&seed.calls[1].0, "--request-id");
+
+    for folder in ["unattended", "separate runner state"] {
+        let f = Fixture::new();
+        let home = f.root.path().join(folder);
+        f.runner_home(&home);
+        let post = home.join("conversation-logs").join(format!("{post_id}.txt"));
+        let ask = home.join("conversations").join(ask_id).join("question.txt");
+        for (path, body) in [(post, &seed.bodies[0]), (ask, &seed.bodies[1])] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        let mut fake = Fake {
+            format_result: Some(Err("existing reservations must reuse their body".into())),
+            ..Fake::default()
+        };
+        bridge::try_post(f.root.path(), &mut fake, "600", &f.body, false, &[]).unwrap();
+        bridge::try_ask(f.root.path(), &mut fake, &f.ask()).unwrap();
+        assert!(fake.format_inputs.is_empty());
+        assert_eq!(fake.bodies, seed.bodies);
+        assert_eq!(argument(&fake.calls[0].0, "--request-id"), post_id);
+        assert_eq!(argument(&fake.calls[1].0, "--request-id"), ask_id);
+        assert_eq!(fake.http_calls, 0);
+    }
+}
+
+#[test]
+fn post_and_ask_recover_the_first_formatted_body() {
+    use sha2::{Digest, Sha256};
+
+    let f = Fixture::new();
+    let original = "展開手順を補足します。\n2.4.1版の設定を確認しました。";
+    let formatted = "展開手順を補足します。\nバージョン2.4.1の設定を確認しました。";
+    fs::write(&f.body, original).unwrap();
+    let mut fake = Fake {
+        format_result: Some(Ok(formatted.into())),
+        error: true,
+        ..Fake::default()
+    };
+    assert!(bridge::try_post(f.root.path(), &mut fake, "600", &f.body, false, &[]).is_err());
+    let first = fake.calls[0].0.clone();
+    let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let identity = json!([
+        "normal-log-v1",
+        "既存の作業への報告",
+        digest(formatted.as_bytes()),
+        "600",
+        false,
+        []
+    ]);
+    let expected_id = format!("normal-log-{}", digest(identity.to_string().as_bytes()));
+    assert_eq!(argument(&first, "--request-id"), expected_id);
+
+    let manifest = f.root.path().join("clarification.json");
+    fs::write(
+        &manifest,
+        json!({"body_sha256":digest(formatted.as_bytes())}).to_string(),
+    )
+    .unwrap();
+    fake.error = false;
+    fake.format_result = Some(Err("updated formatter is unavailable".into()));
+    bridge::try_post_clarification(
+        f.root.path(), &mut fake, "600", &f.body, false, &[], &manifest,
+    )
+    .unwrap();
+    for (call, bytes) in fake.calls.iter().zip(&fake.bodies) {
+        assert_eq!(argument(&call.0, "--request-id"), expected_id);
+        assert_eq!(argument(&call.0, "--body-file"), argument(&first, "--body-file"));
+        assert_eq!(bytes, formatted.as_bytes());
+    }
+    assert_eq!(fake.calls.len(), 3);
+    assert_eq!(fake.format_inputs, [original]);
+    assert_eq!(fake.http_calls, 0);
+
+    let original = "2.4.1版の画面案を選んでください。";
+    let formatted = "バージョン2.4.1の画面案を選んでください。";
+    fs::write(&f.body, original).unwrap();
+    let mut fake = Fake {
+        format_result: Some(Ok(formatted.into())),
+        error: true,
+        ..Fake::default()
+    };
+    let mut own_ask = f.ask();
+    own_ask.scheduler_item = Some(2823);
+    own_ask.scheduler_job = Some("own-job".into());
+    assert!(bridge::try_ask(f.root.path(), &mut fake, &own_ask).is_err());
+    fake.error = false;
+    fake.format_result = Some(Err("updated formatter is unavailable".into()));
+    bridge::try_ask(f.root.path(), &mut fake, &own_ask).unwrap();
+    assert_eq!(fake.calls[0].0, fake.calls[1].0);
+    assert_eq!(fake.format_inputs, [original]);
+    assert_eq!(fake.bodies, [formatted.as_bytes(), formatted.as_bytes()]);
+    let args = &fake.calls[0].0;
+    let decision: Value = serde_json::from_slice(&fs::read(&f.decision).unwrap()).unwrap();
+    let decision_hash = digest(&fs::read(argument(args, "--decision-file")).unwrap());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(argument(args, "--decision-file")).unwrap())
+            .unwrap(),
+        decision
+    );
+    let identity = json!([
+        "normal-ask-v1",
+        digest(formatted.as_bytes()),
+        decision_hash,
+        2823,
+        "画面案の選択",
+        "500"
+    ]);
+    assert_eq!(
+        argument(args, "--request-id"),
+        format!("normal-ask-{}", digest(identity.to_string().as_bytes()))
+    );
+    assert_eq!(fs::read_to_string(&f.body).unwrap(), original);
+
+    let mut ask = f.ask();
+    let image = f.root.path().join("attachment.png");
+    let image_bytes = b"\x89PNG\r\n\x1a\nfixture-original";
+    fs::write(&image, image_bytes).unwrap();
+    ask.attach = vec![image];
+    fake.format_inputs.clear();
+    fake.bodies.clear();
+    fake.attachments.clear();
+    bridge::try_ask(f.root.path(), &mut fake, &ask).unwrap();
+    assert!(fake.format_inputs.is_empty());
+    assert_eq!(fake.bodies, [original.as_bytes()]);
+    assert_eq!(fake.attachments, [image_bytes.to_vec()]);
+}
+
+#[test]
+fn rejected_asks_leave_the_first_valid_body_unreserved() {
+    let f = Fixture::new();
+    let valid = f.ask();
+    let decision = fs::read(&f.decision).unwrap();
+    let mut fake = Fake {
+        format_result: Some(Ok("先に保存してはいけない本文です。".into())),
+        ..Fake::default()
+    };
+
+    for (item, job) in [
+        (Some(3277), None),
+        (None, Some("job-3277")),
+        (Some(0), Some("job-3277")),
+        (Some(3277), Some("invalid job")),
+    ] {
+        let mut args = valid.clone();
+        args.scheduler_item = item;
+        args.scheduler_job = job.map(str::to_owned);
+        assert!(bridge::try_ask(f.root.path(), &mut fake, &args).is_err());
+        assert!(!f.root.path().join("conversation-bridge").exists());
+    }
+
+    let mut args = valid.clone();
+    args.title = "行をまたぐ\nタイトル".into();
+    assert!(bridge::try_ask(f.root.path(), &mut fake, &args).is_err());
+    let original = fs::read(&f.body).unwrap();
+    fs::write(&f.body, "展開先を選んでください。<@123>").unwrap();
+    assert!(bridge::try_ask(f.root.path(), &mut fake, &valid).is_err());
+    fs::write(&f.body, original).unwrap();
+    let mut args = valid.clone();
+    args.thread = Some("000000000000000000500".into());
+    let mut long_origin: Value = serde_json::from_slice(&decision).unwrap();
+    long_origin["scope"]["origin_thread_id"] = json!(args.thread);
+    fs::write(&f.decision, long_origin.to_string()).unwrap();
+    assert!(bridge::try_ask(f.root.path(), &mut fake, &args).is_err());
+    fs::write(&f.decision, r#"{"todo_id":2823,"scope":{"origin_thread_id":"500"}}"#).unwrap();
+    assert!(bridge::try_ask(f.root.path(), &mut fake, &valid).is_err());
+    fs::write(&f.decision, &decision).unwrap();
+    assert!(fake.format_inputs.is_empty());
+    assert!(fake.calls.is_empty());
+    assert!(!f.root.path().join("conversation-bridge").exists());
+
+    let mut actor = valid.clone();
+    actor.scheduler_item = Some(3277);
+    actor.scheduler_job = Some("unverified-job".into());
+    fake.error = true;
+    assert!(bridge::try_ask(f.root.path(), &mut fake, &actor).is_err());
+    assert!(fake.format_inputs.is_empty());
+    assert_eq!(
+        fs::read_dir(f.root.path().join("conversation-bridge"))
+            .unwrap()
+            .count(),
+        0,
+    );
+    fake.calls.clear();
+    fake.bodies.clear();
+    fake.error = false;
+
+    let mut args = valid;
+    args.owner_only = None;
+    fake.format_result = Some(Ok("Chromeで検査してもよろしいですか？".into()));
+    assert_eq!(
+        bridge::try_ask(f.root.path(), &mut fake, &args).unwrap_err(),
+        BLOCKED_MESSAGE,
+    );
+    assert!(fake.calls.is_empty());
+    assert_eq!(
+        fs::read_dir(f.root.path().join("conversation-bridge"))
+            .unwrap()
+            .count(),
+        0,
+    );
+
+    fake.format_result = Some(Ok("画面案を選んでください。<@123>".into()));
+    assert!(bridge::try_ask(f.root.path(), &mut fake, &args).is_err());
+    assert!(fake.calls.is_empty());
+    assert_eq!(
+        fs::read_dir(f.root.path().join("conversation-bridge"))
+            .unwrap()
+            .count(),
+        0,
+    );
+
+    let accepted = "画面案を選んでください。";
+    fake.format_result = Some(Ok(accepted.into()));
+    bridge::try_ask(f.root.path(), &mut fake, &args).unwrap();
+    assert_eq!(fake.bodies, [accepted.as_bytes()]);
+    assert_eq!(fake.calls.len(), 1);
+    assert_eq!(fake.http_calls, 0);
+}
+
+#[test]
+fn bom_owner_action_reports_keep_the_original_body() {
+    let f = Fixture::new();
+    let body = "\u{feff}回答が必要：展開先を選びますか？\na: 既存のフォルダー\nb: 新しいフォルダー";
+    fs::write(&f.body, body).unwrap();
+    let mut fake = Fake {
+        format_result: Some(Err("must not run for an owner action".into())),
+        ..Fake::default()
+    };
+    bridge::try_log(f.root.path(), &mut fake, "展開先", "", Some(&f.body), true, &[]).unwrap();
+    bridge::try_post(f.root.path(), &mut fake, "600", &f.body, true, &[]).unwrap();
+    assert!(fake.format_inputs.is_empty());
+    assert_eq!(fake.bodies, [body.as_bytes(), body.as_bytes()]);
+    assert!(fake.calls.iter().all(|(args, _)| args.iter().any(|arg| arg == "--notify")));
+    bridge::try_ask(f.root.path(), &mut fake, &f.ask()).unwrap();
+    let mut own_ask = f.ask();
+    own_ask.scheduler_item = Some(2823);
+    own_ask.scheduler_job = Some("own-job".into());
+    bridge::try_ask(f.root.path(), &mut fake, &own_ask).unwrap();
+    assert_eq!(fake.bodies.last().unwrap(), body.as_bytes());
+    assert!(fake.format_inputs.is_empty());
 }
 
 #[test]

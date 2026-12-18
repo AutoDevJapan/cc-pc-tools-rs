@@ -14,12 +14,14 @@ use std::{
 };
 
 const DOMAIN: &str = "discord-conversation-mode-v1";
+const RUNNER_CONFIG_DOMAIN: &str = "discord-conversation-config-v1";
 const RUNNER: &str = "D:/CC/Tools/discord-ask/unattended-runner.exe";
 const INPUT_LIMIT: u64 = 1 << 20;
 const IMAGE_LIMIT: u64 = 10 * 1024 * 1024;
 const IMAGE_TOTAL_LIMIT: u64 = 23 * 1024 * 1024;
 const INVALID_MODE: &str = "新しい質問・報告の設定が不正です。設定を有効として扱いません";
 const INVALID_INPUT: &str = "新しい投稿の入力を読み取れないか、内容が不正です";
+const INVALID_RUNNER: &str = "新しい質問・報告のRunner設定を確認できません";
 const SAVE_FAILED: &str = "新しい投稿の入力を保存できません";
 const CHILD_FAILED: &str = "新しい質問・報告の処理が完了していません。同じ内容で再実行してください";
 const CLARIFICATION_FAILED: &str = "説明の送信を確認できませんでした。元の本文と要求を保持し、本人の現在の返信と配達記録を確認してください";
@@ -92,6 +94,7 @@ pub(crate) fn canonical(value: &Value) -> Value {
 
 fn numeric_id(value: &str) -> bool {
     !value.is_empty()
+        && value.len() <= 20
         && value.bytes().all(|byte| byte.is_ascii_digit())
         && value.parse::<u64>().is_ok_and(|id| id != 0)
 }
@@ -417,8 +420,41 @@ fn save_bytes(root: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
     install(file, path, &sha(bytes), bytes.len() as u64)
 }
 
-fn runner_args(home: &Path, command: &str) -> Result<Vec<String>> {
-    let config = home.join("unattended/config.json");
+struct RunnerStorage {
+    config: PathBuf,
+    home: PathBuf,
+    _lease: crate::project::QuestionSourceLease,
+}
+
+#[derive(Deserialize)]
+struct CheckedRunnerConfig {
+    domain: String,
+    home: PathBuf,
+}
+
+fn runner_storage(ask_home: &Path, effects: &mut dyn Effects) -> Result<RunnerStorage> {
+    let config = ask_home.join("unattended/config.json");
+    // Keep the same Windows config in place across preflight and delivery.
+    let lease = crate::project::pin_plain_source(&config).map_err(|_| INVALID_RUNNER)?;
+    let output = effects
+        .run(&runner_args(&config, "check-config")?, 10)
+        .map_err(|_| INVALID_RUNNER)?;
+    if output.code != 0 || output.stdout.len() as u64 > INPUT_LIMIT {
+        return Err(INVALID_RUNNER.into());
+    }
+    let checked: CheckedRunnerConfig =
+        serde_json::from_str(&output.stdout).map_err(|_| INVALID_RUNNER)?;
+    if checked.domain != RUNNER_CONFIG_DOMAIN || !checked.home.is_absolute() {
+        return Err(INVALID_RUNNER.into());
+    }
+    Ok(RunnerStorage {
+        config,
+        home: checked.home,
+        _lease: lease,
+    })
+}
+
+fn runner_args(config: &Path, command: &str) -> Result<Vec<String>> {
     Ok(vec![
         RUNNER.into(),
         "conversation".into(),
@@ -588,25 +624,41 @@ pub fn try_ask(home: &Path, effects: &mut dyn Effects, args: &AskArgs) -> Result
     if args.dry_run || !enabled(home)? {
         return Ok(None);
     }
+    let actor = match (args.scheduler_item, args.scheduler_job.as_deref()) {
+        (None, None) => None,
+        (Some(item), Some(job)) if item > 0 && crate::core::valid_job(job) => Some((item, job)),
+        _ => return Err(INVALID_INPUT.into()),
+    };
     let text = body(&args.body_file)?;
-    ask_gate::enforce(&args.title, &text, args.owner_only)?;
-    if text.trim().is_empty() || args.title.trim().is_empty() {
-        return Err(INVALID_INPUT.into());
-    }
+    let validate_body = |body: &str| {
+        ask_gate::enforce(&args.title, body, args.owner_only)?;
+        crate::recovery_messages::validate_question_body(body)
+    };
+    validate_body(&text)?;
+    crate::recovery_messages::validate_question_title(&args.title)?;
     let decision_path = args.decision_file.as_ref().ok_or(DECISION_REQUIRED)?;
-    let decision: Value = serde_json::from_slice(&read_bounded(decision_path, INPUT_LIMIT)?)
-        .map_err(|_| INVALID_INPUT)?;
+    let decision: Value =
+        serde_json::from_slice(&read_bounded(decision_path, INPUT_LIMIT)?).map_err(|_| INVALID_INPUT)?;
     let todo = decision
         .get("todo_id")
         .and_then(Value::as_u64)
         .filter(|id| *id != 0)
         .ok_or(DECISION_REQUIRED)?;
     let origin = origin(args, &decision)?;
+    let delegated = actor.is_some_and(|(item, _)| item != todo);
+    crate::decision_identity::validate_syntax(&decision)?;
+    let decision_bytes = canonical(&decision).to_string();
+    if decision_bytes.len() as u64 > crate::outbound_format::BODY_LIMIT {
+        return Err(INVALID_INPUT.into());
+    }
+    crate::recovery_messages::validate_followup_text(&decision_bytes)?;
+    let runner = runner_storage(home, effects)?;
+    let mut argv = runner_args(&runner.config, "ask")?;
     let root = home.join("conversation-bridge");
     private_directory(&root)?;
     let scope = crate::question_images::Scope::from_decision(todo, &text, &decision);
     let snapshots = attachments(&root, effects, &args.attach, scope.as_ref(), true)?;
-    let decision = canonical(&decision).to_string();
+    let decision = decision_bytes;
     let mut identity = json!([
         "normal-ask-v1",
         sha(text.as_bytes()),
@@ -624,14 +676,67 @@ pub fn try_ask(home: &Path, effects: &mut dyn Effects, args: &AskArgs) -> Result
                 .map(|file| json!([file.hash, file.extension]))
                 .collect::<Vec<_>>()));
     }
+    let original_request = format!("normal-ask-{}", sha(identity.to_string().as_bytes()));
+    // Attachment qualification binds the original body and decision digests.
+    // A delegated retry can reuse an existing choice. For a first ask,
+    // only the original ToDo's worker can pin the bridge's formatted body.
+    let text = if snapshots.is_empty() && crate::outbound_format::is_prose(&text) {
+        let original_directory = root.join(&original_request);
+        let runner_body = runner
+            .home
+            .join("conversations")
+            .join(&original_request)
+            .join("question.txt");
+        if delegated {
+            // The Runner validates live actor ownership. A tentative caller
+            // can reuse an existing choice but cannot make that choice here.
+            let saved = if saved_original(&runner_body, &text)? {
+                None
+            } else {
+                formatted_body(&original_directory)?
+            };
+            match saved {
+                Some(saved) => {
+                    validate_body(&saved)?;
+                    crate::outbound_format::validate(&text, &saved)?;
+                    saved
+                }
+                None => text,
+            }
+        } else {
+            freeze_body(
+                &root,
+                &original_directory,
+                &runner_body,
+                &text,
+                || effects.format_outbound_body(&text),
+                validate_body,
+            )?
+        }
+    } else {
+        text
+    };
+    identity[1] = json!(sha(text.as_bytes()));
     let request = format!("normal-ask-{}", sha(identity.to_string().as_bytes()));
-    let directory = root.join(&request);
-    private_directory(&directory)?;
+    let retained_directory = root.join(&request);
+    // When there is no attachment or previous snapshot to keep, pass an
+    // isolated copy to Go. Only Go saves inputs after checking the actor.
+    let tentative = if delegated
+        && snapshots.is_empty()
+        && !saved_original(&retained_directory.join("body.txt"), &text)?
+    {
+        Some(tempfile::tempdir_in(&root).map_err(|_| SAVE_FAILED)?)
+    } else {
+        None
+    };
+    let directory = tentative
+        .as_ref()
+        .map_or(retained_directory.as_path(), |dir| dir.path());
+    private_directory(directory)?;
     let body_path = directory.join("body.txt");
     let decision_path = directory.join("decision.json");
     save_bytes(&root, &body_path, text.as_bytes())?;
     save_bytes(&root, &decision_path, decision.as_bytes())?;
-    let mut argv = runner_args(home, "ask")?;
     argv.extend([
         "--request-id".into(),
         request,
@@ -648,19 +753,15 @@ pub fn try_ask(home: &Path, effects: &mut dyn Effects, args: &AskArgs) -> Result
         "--wait".into(),
     ]);
     // Actor context is routing evidence, never part of the original question ID.
-    match (args.scheduler_item, args.scheduler_job.as_deref()) {
-        (None, None) => (),
-        (Some(item), Some(job)) if item > 0 && !job.is_empty() => {
-            argv.extend([
-                "--scheduler-item".into(),
-                item.to_string(),
-                "--scheduler-job".into(),
-                job.into(),
-            ]);
-        }
-        _ => return Err(INVALID_INPUT.into()),
+    if let Some((item, job)) = actor {
+        argv.extend([
+            "--scheduler-item".into(),
+            item.to_string(),
+            "--scheduler-job".into(),
+            job.into(),
+        ]);
     }
-    append_attachments(&root, &directory, snapshots, &mut argv)?;
+    append_attachments(&root, directory, snapshots, &mut argv)?;
     execute(effects, &argv, true, false)
 }
 
@@ -811,6 +912,7 @@ fn send_log(
     {
         return Err(INVALID_INPUT.into());
     }
+    let runner = runner_storage(home, effects)?;
     let root = home.join("conversation-bridge");
     let check_only = clarification.is_some_and(|(_, check, _)| check);
     // Preflight reads caller files without creating any bridge snapshot. Its
@@ -828,18 +930,53 @@ fn send_log(
         .iter()
         .map(|file| json!([file.hash, file.extension]))
         .collect();
-    let identity = json!([
-        "normal-log-v1",
-        title,
-        sha(text.as_bytes()),
-        thread,
-        notify,
-        files
-    ]);
-    let request = format!("normal-log-{}", sha(identity.to_string().as_bytes()));
+    let request_for = |body: &str| {
+        let identity = json!([
+            "normal-log-v1",
+            title,
+            sha(body.as_bytes()),
+            thread,
+            notify,
+            files
+        ]);
+        format!("normal-log-{}", sha(identity.to_string().as_bytes()))
+    };
+    let original_request = request_for(text);
+    let original_directory = root.join(&original_request);
+    let runner_body = runner
+        .home
+        .join("conversation-logs")
+        .join(format!("{original_request}.txt"));
+    let format_report = crate::outbound_format::is_prose(text);
+    let raw_reserved = clarification.is_some()
+        && (saved_original(&original_directory.join("body.txt"), text)?
+            || saved_original(&runner_body, text)?);
+    let frozen = if clarification.is_some() {
+        // Use the already committed body on recovery. A signed first send is
+        // verified against its exact input, without invoking the formatter.
+        if raw_reserved {
+            None
+        } else {
+            formatted_body(&original_directory)?
+        }
+    } else if format_report {
+        Some(freeze_body(
+            &root,
+            &original_directory,
+            &runner_body,
+            text,
+            || effects.format_outbound_body(text),
+            |_| Ok(()),
+        )?)
+    } else {
+        None
+    };
+    let text = frozen.as_deref().unwrap_or(text);
+    let request = request_for(text);
     let directory = root.join(&request);
     let body_path = directory.join("body.txt");
     if let Some((manifest, _, source)) = clarification {
+        let formatted_path = original_directory.join("formatted/body.txt");
         let inspected_body = match fs::symlink_metadata(&body_path) {
             Ok(_) => {
                 if read_bounded(&body_path, INPUT_LIMIT)? != text.as_bytes() {
@@ -847,10 +984,18 @@ fn send_log(
                 }
                 body_path.as_path()
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => source,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if raw_reserved {
+                    &runner_body
+                } else if frozen.is_some() {
+                    &formatted_path
+                } else {
+                    source
+                }
+            }
             Err(_) => return Err(SAVE_FAILED.into()),
         };
-        let mut args = runner_args(home, "log")?;
+        let mut args = runner_args(&runner.config, "log")?;
         args.extend([
             "--request-id".into(),
             request.clone(),
@@ -876,10 +1021,25 @@ fn send_log(
         if check_only {
             return Ok(Some(checked));
         }
+        if format_report
+            && frozen.is_none()
+            && freeze_body(
+                &root,
+                &original_directory,
+                &runner_body,
+                text,
+                || Ok(text.to_owned()),
+                |_| Ok(()),
+            )? != text
+        {
+            // A normal post won the reservation during the authenticated
+            // preflight. The proof must match the winning body's bytes.
+            return Err(CLARIFICATION_FAILED.into());
+        }
     }
     private_directory(&directory)?;
     save_bytes(&root, &body_path, text.as_bytes())?;
-    let mut argv = runner_args(home, "log")?;
+    let mut argv = runner_args(&runner.config, "log")?;
     argv.extend([
         "--request-id".into(),
         request,
@@ -907,6 +1067,73 @@ fn send_log(
     } else {
         result
     }
+}
+
+fn saved_original(path: &Path, source: &str) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) if read_bounded(path, INPUT_LIMIT)? == source.as_bytes() => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        _ => Err(SAVE_FAILED.into()),
+    }
+}
+
+fn formatted_body(original_directory: &Path) -> Result<Option<String>> {
+    let dir = original_directory.join("formatted");
+    match fs::symlink_metadata(&dir) {
+        Ok(info) if info.is_dir() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        _ => return Err(SAVE_FAILED.into()),
+    }
+    let output = read_bounded(&dir.join("body.txt"), crate::outbound_format::BODY_LIMIT)?;
+    if read_bounded(&dir.join("body.sha256"), 64)? != sha(&output).as_bytes() {
+        return Err(SAVE_FAILED.into());
+    }
+    String::from_utf8(output).map(Some).map_err(|_| SAVE_FAILED.into())
+}
+
+// Pin the choice under the original input's ID before forming the send ID.
+// Transport and recovery keep their existing hash contract on the sent bytes.
+fn freeze_body(
+    root: &Path,
+    original_directory: &Path,
+    runner_body: &Path,
+    source: &str,
+    format: impl FnOnce() -> Result<String>,
+    validate: impl Fn(&str) -> Result<()>,
+) -> Result<String> {
+    let validate_body = |body: &str| {
+        validate(body)?;
+        crate::outbound_format::validate(source, body)
+    };
+    if saved_original(runner_body, source)? {
+        // The Runner's existing request takes priority over a local candidate.
+        return Ok(source.to_owned());
+    }
+    if let Some(body) = formatted_body(original_directory)? {
+        validate_body(&body)?;
+        return Ok(body);
+    }
+    if saved_original(&original_directory.join("body.txt"), source)? {
+        // A previous bridge may already have sent or reserved the raw input.
+        return Ok(source.to_owned());
+    }
+    let body = format().map_err(|_| crate::outbound_format::FAILED)?;
+    validate_body(&body)?;
+    private_directory(original_directory)?;
+    let staging = tempfile::tempdir_in(root).map_err(|_| SAVE_FAILED)?;
+    save_bytes(root, &staging.path().join("body.txt"), body.as_bytes())?;
+    save_bytes(
+        root,
+        &staging.path().join("body.sha256"),
+        sha(body.as_bytes()).as_bytes(),
+    )?;
+    // Racing callers use the same complete directory before contacting Go.
+    if fs::rename(staging.path(), original_directory.join("formatted")).is_ok() {
+        return Ok(body);
+    }
+    let body = formatted_body(original_directory)?.ok_or(SAVE_FAILED)?;
+    validate_body(&body)?;
+    Ok(body)
 }
 
 fn append_attachments(

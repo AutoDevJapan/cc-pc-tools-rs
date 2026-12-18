@@ -15,6 +15,7 @@ import (
 )
 
 const conversationDefaultConfig = "D:/CC/Tools/discord-ask/unattended/config.json"
+const conversationConfigDomain = "discord-conversation-config-v1"
 const conversationCLIDeadline = 60 * time.Second
 const nativePartialCLIDeadline = 240 * time.Second
 
@@ -146,7 +147,7 @@ func parseConversationCLI(args []string) (conversationCLIOptions, error) {
 	case "withdraw":
 		conversationStringFlag(fs, "request-id", &opts.RequestID)
 		conversationStringFlag(fs, "reason-file", &opts.ReasonFile)
-	case "status":
+	case "status", "check-config":
 		if global.NArg() != 1 {
 			return opts, errConversationArguments
 		}
@@ -268,14 +269,52 @@ type conversationLoadOptions struct {
 	Credentials bool
 }
 
-func loadConversationRunner(configPath string, mode conversationLoadOptions) (conversationCLIBackend, func(), error) {
+func readConversationConfig(configPath string) (Config, error) {
 	var cfg Config
 	if readJSON(configPath, 1<<20, &cfg) != nil {
-		return nil, nil, errors.New("configuration unavailable")
+		return Config{}, errors.New("configuration unavailable")
 	}
 	since, err := time.Parse(time.RFC3339Nano, cfg.Since)
 	if err != nil || since.Before(time.Date(2026, 10, 13, 0, 0, 0, 0, time.UTC)) || since.After(time.Now()) || !filepath.IsAbs(cfg.Home) || cfg.Project != "cc-pc-tools-rs" {
-		return nil, nil, errors.New("configuration scope invalid")
+		return Config{}, errors.New("configuration scope invalid")
+	}
+	return cfg, nil
+}
+
+func readConversationDestination(path string) (Destination, error) {
+	var destination Destination
+	if readJSON(path, 1<<20, &destination) != nil {
+		return Destination{}, errors.New("destination unavailable")
+	}
+	for _, id := range []string{destination.Guild, destination.Forum, destination.Owner, destination.Bot} {
+		if _, ok := number(id); !ok {
+			return Destination{}, errors.New("destination invalid")
+		}
+	}
+	return destination, nil
+}
+
+// The bridge uses the same typed configuration and destination readers as a
+// send. A first install can verify these inputs before a ledger exists.
+func checkConversationConfig(configPath string, out io.Writer) int {
+	cfg, err := readConversationConfig(configPath)
+	if err == nil {
+		_, err = readConversationDestination(cfg.NotifyConfig)
+	}
+	if err != nil {
+		_, _ = io.WriteString(out, "conversation unavailable\n")
+		return 1
+	}
+	if json.NewEncoder(out).Encode(map[string]string{"domain": conversationConfigDomain, "home": cfg.Home}) != nil {
+		return 1
+	}
+	return 0
+}
+
+func loadConversationRunner(configPath string, mode conversationLoadOptions) (conversationCLIBackend, func(), error) {
+	cfg, err := readConversationConfig(configPath)
+	if err != nil {
+		return nil, nil, err
 	}
 	unlock := func() {}
 	if mode.ReadOnly {
@@ -302,14 +341,9 @@ func loadConversationRunner(configPath string, mode conversationLoadOptions) (co
 			unlock()
 		}
 	}()
-	var destination Destination
-	if readJSON(cfg.NotifyConfig, 1<<20, &destination) != nil {
-		return nil, nil, errors.New("destination unavailable")
-	}
-	for _, id := range []string{destination.Guild, destination.Forum, destination.Owner, destination.Bot} {
-		if _, ok := number(id); !ok {
-			return nil, nil, errors.New("destination invalid")
-		}
+	destination, err := readConversationDestination(cfg.NotifyConfig)
+	if err != nil {
+		return nil, nil, err
 	}
 	state, err := loadIndependentState(cfg, destination)
 	if err != nil {
@@ -351,6 +385,9 @@ func conversationCLIWithGuard(args []string, out io.Writer, load func(string) (c
 	if err != nil {
 		_, _ = io.WriteString(out, "invalid conversation arguments\n")
 		return 1
+	}
+	if opts.Command == "check-config" {
+		return checkConversationConfig(opts.Config, out)
 	}
 	budget := conversationCLIDeadline
 	if opts.Command == "native-implementation-record" {
